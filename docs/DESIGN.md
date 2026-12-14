@@ -243,6 +243,8 @@ What `RaftLog` does in detail:
 
 ### 4.3 `AppendEntries` (follower side)
 
+**Wire format (done).** `AppendEntriesRequest` gains `prev_log_index`, `prev_log_term`, `entries` and `leader_commit`. An `Entry` carries `term`, a `CommandType` (`PUT`, `DELETE`, `NOOP`; `UNSPECIFIED` is rejected) and key/value, but **no index**: entries sit at `prev_log_index + 1, + 2, ...`, so the index cannot disagree with the position. `AppendEntriesResponse` gains `match_index` (on success: `prev_log_index + entries`, so the leader never has to remember what a request carried, and a late reply cannot lower `matchIndex` because the leader only raises it) and `conflict_index` (on a failed check: where the leader should try next). `EntryCodec` converts between `Entry` and `LogEntry`.
+
 The leader sends `(term, leaderId, prevLogIndex, prevLogTerm, entries[], leaderCommit)`. The rules live in a pure class, `AppendEntriesHandler`, tested one rule at a time like `VoteHandler`:
 
 1. Reject if the follower has no entry at `prevLogIndex` with term `prevLogTerm`. The reply carries a `conflict_index` hint, so the leader can skip back more than one entry per round trip.

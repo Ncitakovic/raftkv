@@ -129,7 +129,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 |---|-----------|--------|
 | 1 | Single-node store: gRPC API, write-ahead log, crash recovery, Docker, CI | ✅ Done |
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
-| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader | 🔨 In progress (step 1 of 7 done) |
+| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader | 🔨 In progress (step 2 of 7 done) |
 | 4 | Fault-injection test suite: kill nodes, partition the network, check no acknowledged write is lost | ⏳ Planned |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes | ⏳ Planned |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |

@@ -14,8 +14,8 @@ service Raft {
   // Sent by a candidate to collect votes for an election (Raft paper §5.2, §5.4.1).
   rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse);
 
-  // Sent by the leader to assert its leadership and, from milestone 3 on, to replicate log
-  // entries (Raft paper §5.3). In milestone 2 it is only used as a heartbeat.
+  // Sent by the leader to replicate log entries and, with no entries, as a heartbeat that
+  // asserts its leadership (Raft paper §5.3).
   rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
 }
 
@@ -73,13 +73,49 @@ message AppendEntriesRequest {
   // (FAILED_PRECONDITION with a leader hint, see kv.proto).
   string leader_id = 2;
 
-  // Milestone 3 (log replication) will add, as fields 3..6:
-  //   prev_log_index - index of the log entry immediately preceding the new ones
-  //   prev_log_term  - term of that entry; together they form the consistency check (§5.3)
-  //   entries        - log entries to store (empty for a heartbeat)
-  //   leader_commit  - the leader's commitIndex, so followers know what they may apply
-  // Until then, every AppendEntries is a heartbeat: it only resets the follower's
-  // election timeout and propagates the leader's term.
+  // Index of the log entry just before the new ones (0 if they start the log).
+  // Needed for the consistency check (§5.3): the follower accepts the entries only if its own
+  // entry at prev_log_index has term prev_log_term. By induction, the two logs then agree on
+  // everything up to prev_log_index (Log Matching).
+  uint64 prev_log_index = 3;
+
+  // Term of the entry at prev_log_index (0 if prev_log_index is 0). See prev_log_index.
+  uint64 prev_log_term = 4;
+
+  // Entries to store, at indexes prev_log_index + 1, + 2, ... Empty for a heartbeat.
+  // The index is not sent: it follows from the position, so it cannot disagree with it.
+  repeated Entry entries = 5;
+
+  // The leader's commitIndex.
+  // Needed so followers learn which entries are committed and may be applied to their state
+  // machine; a follower never applies past the last entry it has verified against the leader.
+  uint64 leader_commit = 6;
+}
+
+// One log entry as sent over the wire (the on-disk format is RaftLog's own).
+message Entry {
+  // Term in which a leader created the entry.
+  // Needed for the consistency check and for spotting conflicts: entries at the same index with
+  // different terms are different entries, and the follower deletes its own from there on.
+  uint64 term = 1;
+
+  // What the entry does to the key-value state machine.
+  CommandType type = 2;
+
+  // Key for PUT and DELETE; empty for NOOP.
+  string key = 3;
+
+  // Value for PUT; empty otherwise.
+  bytes value = 4;
+}
+
+enum CommandType {
+  // Not a valid command: an unset field. Receivers reject it.
+  COMMAND_TYPE_UNSPECIFIED = 0;
+  COMMAND_TYPE_PUT = 1;
+  COMMAND_TYPE_DELETE = 2;
+  // Changes nothing. A new leader appends one to commit entries of earlier terms.
+  COMMAND_TYPE_NOOP = 3;
 }
 
 message AppendEntriesResponse {
@@ -87,8 +123,20 @@ message AppendEntriesResponse {
   // Needed so a deposed leader learns about the newer term and steps down to follower.
   uint64 term = 1;
 
-  // True if the receiver accepted the leader for this term.
-  // In milestone 2 it is false only when the request's term is stale. From milestone 3 on it
-  // is also false when the follower's log fails the prev_log_index/prev_log_term check.
+  // True if the receiver accepted the leader for this term and its log passed the
+  // prev_log_index/prev_log_term check; the entries are then stored (and fsync'd).
   bool success = 2;
+
+  // On success: the index of the last entry the follower now holds that matches the leader's
+  // (prev_log_index + number of entries).
+  // Needed so the leader can advance matchIndex without remembering what each request carried,
+  // which also keeps a late, reordered response from moving matchIndex backwards (the leader
+  // only ever raises it).
+  uint64 match_index = 3;
+
+  // On a failed consistency check: the index the leader should try next for this follower.
+  // If the follower's log is too short, its last index + 1; otherwise the first index of the
+  // follower's term at prev_log_index, so a whole conflicting term is skipped in one round trip
+  // instead of one entry at a time. 0 when the request was rejected for its term.
+  uint64 conflict_index = 4;
 }
