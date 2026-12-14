@@ -1,0 +1,326 @@
+package io.github.ncitakovic.raftkv.log;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class RaftLogTest {
+
+    @TempDir
+    Path dir;
+
+    private Path file() {
+        return dir.resolve("raft-log");
+    }
+
+    // ---- basics ----
+
+    @Test
+    void newLogIsEmptyAndHasOnlyAHeader() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(0, log.lastIndex());
+            assertEquals(0, log.lastTerm());
+            assertEquals(0, log.termAt(0));
+        }
+        assertEquals(RaftLog.FILE_HEADER_BYTES, Files.size(file()));
+    }
+
+    @Test
+    void appendAssignsConsecutiveIndexesAndKeepsTerms() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(1, log.append(1, Command.noop()));
+            assertEquals(2, log.append(1, Command.put("a", bytes("1"))));
+            assertEquals(3, log.append(3, Command.delete("a")));
+            assertEquals(3, log.lastIndex());
+            assertEquals(3, log.lastTerm());
+            assertEquals(1, log.termAt(2));
+            assertEquals(new LogEntry(2, 1, Command.put("a", bytes("1"))), log.entry(2));
+        }
+    }
+
+    @Test
+    void reopenRecoversEntriesWithTheirTerms() throws IOException {
+        List<LogEntry> written = List.of(
+                new LogEntry(1, 1, Command.noop()),
+                new LogEntry(2, 1, Command.put("a", bytes("1"))),
+                new LogEntry(3, 2, Command.noop()),
+                new LogEntry(4, 2, Command.delete("a")));
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(written);
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(written, log.entriesFrom(1, 100));
+            assertEquals(2, log.lastTerm());
+            assertEquals(5, log.append(2, Command.put("b", bytes("2"))));
+        }
+    }
+
+    @Test
+    void termAtAndEntryRejectIndexesWithoutAnEntry() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.noop());
+            assertThrows(IndexOutOfBoundsException.class, () -> log.termAt(2));
+            assertThrows(IndexOutOfBoundsException.class, () -> log.termAt(-1));
+            assertThrows(IndexOutOfBoundsException.class, () -> log.entry(0));
+        }
+    }
+
+    @Test
+    void entriesFromReturnsAtMostTheRequestedNumber() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            for (int i = 0; i < 5; i++) {
+                log.append(1, Command.put("k" + i, bytes("v")));
+            }
+            assertEquals(List.of(log.entry(2), log.entry(3)), log.entriesFrom(2, 2));
+            assertEquals(List.of(log.entry(5)), log.entriesFrom(5, 10));
+            assertTrue(log.entriesFrom(6, 10).isEmpty());
+            assertThrows(IndexOutOfBoundsException.class, () -> log.entriesFrom(7, 10));
+            assertThrows(IndexOutOfBoundsException.class, () -> log.entriesFrom(0, 10));
+        }
+    }
+
+    // ---- appends must continue the log ----
+
+    @Test
+    void appendRejectsAGapAndChangesNothing() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.noop());
+            long sizeBefore = Files.size(file());
+            assertThrows(IllegalArgumentException.class,
+                    () -> log.append(List.of(new LogEntry(3, 1, Command.noop()))));
+            assertThrows(IllegalArgumentException.class, () -> log.append(List.of(
+                    new LogEntry(2, 1, Command.noop()),
+                    new LogEntry(4, 1, Command.noop()))));
+            assertEquals(1, log.lastIndex());
+            assertEquals(sizeBefore, Files.size(file()));
+        }
+    }
+
+    @Test
+    void appendRejectsATermThatGoesBackwards() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(3, Command.noop());
+            assertThrows(IllegalArgumentException.class, () -> log.append(2, Command.noop()));
+            assertEquals(1, log.lastIndex());
+        }
+    }
+
+    @Test
+    void appendRejectsAnOversizedRecordAndChangesNothing() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            byte[] huge = new byte[RaftLog.MAX_RECORD_BYTES];
+            assertThrows(IllegalArgumentException.class, () -> log.append(1, Command.put("k", huge)));
+            assertEquals(0, log.lastIndex());
+            assertEquals(RaftLog.FILE_HEADER_BYTES, Files.size(file()));
+        }
+    }
+
+    // ---- truncateFrom ----
+
+    @Test
+    void truncateFromDeletesTheSuffixInMemoryAndOnDisk() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.put("a", bytes("1")));
+            log.append(1, Command.put("b", bytes("2")));
+            log.append(2, Command.put("c", bytes("3")));
+            log.truncateFrom(2);
+            assertEquals(1, log.lastIndex());
+            assertEquals(1, log.lastTerm());
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(List.of(new LogEntry(1, 1, Command.put("a", bytes("1")))), log.entriesFrom(1, 10));
+        }
+    }
+
+    @Test
+    void conflictingSuffixIsReplacedByTheLeadersEntries() throws IOException {
+        // A follower holds entries 2-3 from a deposed leader of term 1; the new leader (term 2) has others.
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.put("a", bytes("1")));
+            log.append(1, Command.put("old", bytes("x")));
+            log.append(1, Command.put("old", bytes("y")));
+            log.truncateFrom(2);
+            log.append(List.of(
+                    new LogEntry(2, 2, Command.noop()),
+                    new LogEntry(3, 2, Command.put("new", bytes("z")))));
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(List.of(
+                    new LogEntry(1, 1, Command.put("a", bytes("1"))),
+                    new LogEntry(2, 2, Command.noop()),
+                    new LogEntry(3, 2, Command.put("new", bytes("z")))), log.entriesFrom(1, 10));
+        }
+    }
+
+    @Test
+    void truncateFromTheWholeLogLeavesItEmpty() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.noop());
+            log.append(1, Command.noop());
+            log.truncateFrom(1);
+            assertEquals(0, log.lastIndex());
+            assertEquals(0, log.lastTerm());
+            assertEquals(1, log.append(2, Command.noop()));
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(List.of(new LogEntry(1, 2, Command.noop())), log.entriesFrom(1, 10));
+        }
+    }
+
+    @Test
+    void truncateFromJustPastTheEndChangesNothingAndOtherIndexesAreRejected() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.noop());
+            long sizeBefore = Files.size(file());
+            log.truncateFrom(2);
+            assertEquals(1, log.lastIndex());
+            assertEquals(sizeBefore, Files.size(file()));
+            assertThrows(IndexOutOfBoundsException.class, () -> log.truncateFrom(0));
+            assertThrows(IndexOutOfBoundsException.class, () -> log.truncateFrom(3));
+        }
+    }
+
+    @Test
+    void crashBetweenTruncateAndAppendLeavesTheShorterLog() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.put("a", bytes("1")));
+            log.append(1, Command.put("b", bytes("2")));
+            log.truncateFrom(2);
+            // The process dies here, before the leader's entries are appended.
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(1, log.lastIndex());
+            assertEquals(2, log.append(2, Command.put("c", bytes("3"))));
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(new LogEntry(2, 2, Command.put("c", bytes("3"))), log.entry(2));
+        }
+    }
+
+    // ---- crash damage ----
+
+    @Test
+    void tornRecordAfterATruncateIsDroppedOnOpen() throws IOException {
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(1, Command.put("a", bytes("1")));
+            log.append(1, Command.put("b", bytes("2")));
+            log.truncateFrom(2);
+            log.append(2, Command.put("c", bytes("3")));
+        }
+        long intactSize = Files.size(file());
+        // A crash during the next append: a header promising 100 bytes, followed by only 3.
+        appendRaw(ByteBuffer.allocate(11).putInt(100).putInt(0).put(new byte[] {1, 2, 3}).array());
+
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(2, log.lastIndex());
+            assertEquals(2, log.lastTerm());
+            assertEquals(intactSize, Files.size(file()));
+            assertEquals(3, log.append(2, Command.put("d", bytes("4"))));
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(3, log.lastIndex());
+        }
+    }
+
+    @Test
+    void recordWithABadChecksumAtTheEndIsDropped() throws IOException {
+        LogEntry first = new LogEntry(1, 1, Command.put("a", bytes("1")));
+        try (RaftLog log = RaftLog.open(file())) {
+            log.append(List.of(first, new LogEntry(2, 1, Command.put("b", bytes("2")))));
+        }
+        flipByte(Files.size(file()) - 1);
+
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(List.of(first), log.entriesFrom(1, 10));
+            assertEquals(RaftLog.FILE_HEADER_BYTES + RaftLog.record(first).length, Files.size(file()));
+        }
+    }
+
+    @Test
+    void incompleteHeaderStartsAnEmptyLog() throws IOException {
+        Files.write(file(), new byte[] {0x52, 0x4C});
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(0, log.lastIndex());
+            assertEquals(1, log.append(1, Command.noop()));
+        }
+        try (RaftLog log = RaftLog.open(file())) {
+            assertEquals(1, log.lastIndex());
+        }
+    }
+
+    // ---- damage that is not a torn write: refuse to open, leave the file alone ----
+
+    @Test
+    void fileThatIsNotARaftLogIsRefusedAndLeftUntouched() throws IOException {
+        // For example the milestone-1 log, which starts with a record length.
+        try (WriteAheadLog wal = WriteAheadLog.open(file())) {
+            wal.append(Command.put("a", bytes("1")));
+        }
+        byte[] before = Files.readAllBytes(file());
+        IOException e = assertThrows(IOException.class, () -> RaftLog.open(file()));
+        assertTrue(e.getMessage().contains("not a RaftKV Raft log"), e.getMessage());
+        assertArrayEquals(before, Files.readAllBytes(file()));
+    }
+
+    @Test
+    void unknownVersionIsRefused() throws IOException {
+        Files.write(file(), ByteBuffer.allocate(RaftLog.FILE_HEADER_BYTES).putInt(RaftLog.MAGIC).put((byte) 9).array());
+        IOException e = assertThrows(IOException.class, () -> RaftLog.open(file()));
+        assertTrue(e.getMessage().contains("version 9"), e.getMessage());
+    }
+
+    @Test
+    void indexGapOnDiskIsRefused() throws IOException {
+        writeLogFile(new LogEntry(1, 1, Command.noop()), new LogEntry(3, 1, Command.noop()));
+        IOException e = assertThrows(IOException.class, () -> RaftLog.open(file()));
+        assertTrue(e.getMessage().contains("index gap"), e.getMessage());
+    }
+
+    @Test
+    void termGoingBackwardsOnDiskIsRefused() throws IOException {
+        writeLogFile(new LogEntry(1, 2, Command.noop()), new LogEntry(2, 1, Command.noop()));
+        IOException e = assertThrows(IOException.class, () -> RaftLog.open(file()));
+        assertTrue(e.getMessage().contains("term goes backwards"), e.getMessage());
+    }
+
+    // ---- helpers ----
+
+    /** Writes a header and the given records directly, bypassing RaftLog's checks. */
+    private void writeLogFile(LogEntry... entries) throws IOException {
+        Files.write(file(), ByteBuffer.allocate(RaftLog.FILE_HEADER_BYTES).putInt(RaftLog.MAGIC).put(RaftLog.VERSION).array());
+        for (LogEntry entry : entries) {
+            appendRaw(RaftLog.record(entry));
+        }
+    }
+
+    private void appendRaw(byte[] data) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(file().toFile(), "rw")) {
+            raf.seek(raf.length());
+            raf.write(data);
+        }
+    }
+
+    private void flipByte(long position) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(file().toFile(), "rw")) {
+            raf.seek(position);
+            int b = raf.read();
+            raf.seek(position);
+            raf.write(b ^ 0xFF);
+        }
+    }
+
+    private static byte[] bytes(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+}

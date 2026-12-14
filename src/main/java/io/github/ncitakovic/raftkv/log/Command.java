@@ -13,7 +13,9 @@ public record Command(Type type, String key, byte[] value) {
 
     public enum Type {
         PUT((byte) 1),
-        DELETE((byte) 2);
+        DELETE((byte) 2),
+        /** Changes nothing. A new leader appends one to commit entries of earlier terms (DESIGN section 4.4). */
+        NOOP((byte) 3);
 
         private final byte code;
 
@@ -47,6 +49,10 @@ public record Command(Type type, String key, byte[] value) {
 
     public static Command delete(String key) {
         return new Command(Type.DELETE, key, null);
+    }
+
+    public static Command noop() {
+        return new Command(Type.NOOP, "", null);
     }
 
     @Override

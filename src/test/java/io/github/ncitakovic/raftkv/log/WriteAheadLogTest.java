@@ -50,9 +50,9 @@ class WriteAheadLogTest {
         try (WriteAheadLog wal = WriteAheadLog.open(file())) {
             List<LogEntry> entries = wal.recoveredEntries();
             assertEquals(3, entries.size());
-            assertEquals(new LogEntry(1, Command.put("a", bytes("1"))), entries.get(0));
-            assertEquals(new LogEntry(2, Command.put("b", bytes("2"))), entries.get(1));
-            assertEquals(new LogEntry(3, Command.delete("a")), entries.get(2));
+            assertEquals(new LogEntry(1, 0, Command.put("a", bytes("1"))), entries.get(0));
+            assertEquals(new LogEntry(2, 0, Command.put("b", bytes("2"))), entries.get(1));
+            assertEquals(new LogEntry(3, 0, Command.delete("a")), entries.get(2));
             assertEquals(4, wal.append(Command.put("c", bytes("3"))));
         }
     }
@@ -108,7 +108,7 @@ class WriteAheadLogTest {
     @Test
     void encodeDecodeRoundTripsBinaryValuesAndUnicodeKeys() {
         byte[] value = {0, -1, 127, -128, 42};
-        LogEntry entry = new LogEntry(7, Command.put("ključ-🔑", value));
+        LogEntry entry = new LogEntry(7, 0, Command.put("ključ-🔑", value));
         LogEntry decoded = WriteAheadLog.decode(WriteAheadLog.encode(entry));
         assertEquals(entry, decoded);
         assertArrayEquals(value, decoded.command().value());
