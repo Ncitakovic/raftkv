@@ -92,7 +92,7 @@ public final class WriteAheadLog implements Closeable {
      */
     public long append(Command command) throws IOException {
         long index = lastIndex + 1;
-        byte[] payload = encode(new LogEntry(index, command));
+        byte[] payload = encode(new LogEntry(index, 0, command));
         if (payload.length > MAX_RECORD_BYTES) {
             throw new IllegalArgumentException("Record too large: " + payload.length + " bytes");
         }
@@ -178,6 +178,6 @@ public final class WriteAheadLog implements Closeable {
         buf.get(key);
         byte[] value = new byte[buf.getInt()];
         buf.get(value);
-        return new LogEntry(index, new Command(type, new String(key, StandardCharsets.UTF_8), value));
+        return new LogEntry(index, 0, new Command(type, new String(key, StandardCharsets.UTF_8), value));
     }
 }

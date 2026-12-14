@@ -17,31 +17,41 @@ class KvStateMachineTest {
     @Test
     void putGetDelete() {
         KvStateMachine sm = new KvStateMachine();
-        assertFalse(sm.apply(new LogEntry(1, Command.put("k", bytes("v1")))));
-        assertTrue(sm.apply(new LogEntry(2, Command.put("k", bytes("v2")))));
+        assertFalse(sm.apply(new LogEntry(1, 1, Command.put("k", bytes("v1")))));
+        assertTrue(sm.apply(new LogEntry(2, 1, Command.put("k", bytes("v2")))));
         assertArrayEquals(bytes("v2"), sm.get("k").orElseThrow());
 
-        assertTrue(sm.apply(new LogEntry(3, Command.delete("k"))));
+        assertTrue(sm.apply(new LogEntry(3, 1, Command.delete("k"))));
         assertTrue(sm.get("k").isEmpty());
-        assertFalse(sm.apply(new LogEntry(4, Command.delete("k"))));
+        assertFalse(sm.apply(new LogEntry(4, 1, Command.delete("k"))));
         assertEquals(4, sm.lastApplied());
+    }
+
+    @Test
+    void noopChangesNoKeyButAdvancesLastApplied() {
+        KvStateMachine sm = new KvStateMachine();
+        sm.apply(new LogEntry(1, 1, Command.put("k", bytes("v"))));
+        assertFalse(sm.apply(new LogEntry(2, 2, Command.noop())));
+        assertArrayEquals(bytes("v"), sm.get("k").orElseThrow());
+        assertEquals(1, sm.size());
+        assertEquals(2, sm.lastApplied());
     }
 
     @Test
     void rejectsOutOfOrderOrDuplicateEntries() {
         KvStateMachine sm = new KvStateMachine();
-        sm.apply(new LogEntry(1, Command.put("a", bytes("1"))));
-        assertThrows(IllegalStateException.class, () -> sm.apply(new LogEntry(1, Command.put("a", bytes("1")))));
-        assertThrows(IllegalStateException.class, () -> sm.apply(new LogEntry(3, Command.put("a", bytes("1")))));
+        sm.apply(new LogEntry(1, 1, Command.put("a", bytes("1"))));
+        assertThrows(IllegalStateException.class, () -> sm.apply(new LogEntry(1, 1, Command.put("a", bytes("1")))));
+        assertThrows(IllegalStateException.class, () -> sm.apply(new LogEntry(3, 1, Command.put("a", bytes("1")))));
     }
 
     @Test
     void sameEntriesProduceSameStateOnEveryReplica() {
         List<LogEntry> log = List.of(
-                new LogEntry(1, Command.put("x", bytes("1"))),
-                new LogEntry(2, Command.put("y", bytes("2"))),
-                new LogEntry(3, Command.delete("x")),
-                new LogEntry(4, Command.put("z", bytes("3"))));
+                new LogEntry(1, 1, Command.put("x", bytes("1"))),
+                new LogEntry(2, 1, Command.put("y", bytes("2"))),
+                new LogEntry(3, 1, Command.delete("x")),
+                new LogEntry(4, 1, Command.put("z", bytes("3"))));
         KvStateMachine a = new KvStateMachine();
         KvStateMachine b = new KvStateMachine();
         log.forEach(a::apply);
@@ -58,7 +68,7 @@ class KvStateMachineTest {
     void returnedValuesCannotMutateState() {
         KvStateMachine sm = new KvStateMachine();
         byte[] original = bytes("value");
-        sm.apply(new LogEntry(1, Command.put("k", original)));
+        sm.apply(new LogEntry(1, 1, Command.put("k", original)));
         original[0] = 'X';
         sm.get("k").orElseThrow()[1] = 'Y';
         assertArrayEquals(bytes("value"), sm.get("k").orElseThrow());

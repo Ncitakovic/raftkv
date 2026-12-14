@@ -31,6 +31,7 @@ public final class KvStateMachine {
         boolean existed = switch (c.type()) {
             case PUT -> data.put(c.key(), c.value()) != null;
             case DELETE -> data.remove(c.key()) != null;
+            case NOOP -> false;
         };
         lastApplied = entry.index();
         return existed;

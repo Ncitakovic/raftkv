@@ -60,7 +60,7 @@ public final class DurableKvStore implements Closeable {
 
     private synchronized WriteResult write(Command command) throws IOException {
         long index = wal.append(command);
-        boolean existed = stateMachine.apply(new LogEntry(index, command));
+        boolean existed = stateMachine.apply(new LogEntry(index, 0, command));
         return new WriteResult(index, existed);
     }
 

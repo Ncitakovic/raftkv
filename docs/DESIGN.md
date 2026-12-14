@@ -216,7 +216,7 @@ Before PreVote and these fixes, a leader restarted after 13 s took leadership ba
 
 **Logging.** slf4j-simple with timestamps (`HH:mm:ss.SSS`), so election timing can be read from the logs.
 
-## 4. Milestone 3: log replication (next)
+## 4. Milestone 3: log replication (in progress)
 
 Goal: a write acknowledged to a client is stored on a majority and is never lost; every node applies the same commands in the same order; reads return the latest acknowledged data.
 
@@ -229,9 +229,17 @@ Goal: a write acknowledged to a client is stored on a majority and is never lost
 | Leader hint for clients | A follower answers writes and reads with `FAILED_PRECONDITION` and gRPC metadata **`raftkv-leader-id`** (for example `b`), when it knows the leader. | Nodes know each other only by node-to-node address; the client-facing address differs (in Docker, the host ports). An advertised client address is future work (§4.9). |
 | Reads | **ReadIndex** in this milestone (§4.6). | Reading the local map of a node that believes it is leader can return stale data from a deposed leader. |
 
-### 4.2 Log entries gain a term
+### 4.2 Log entries gain a term (done)
 
-`LogEntry(index, term, command)`. A new class `RaftLog` replaces the use of `WriteAheadLog`: CRC32-checked, fsync'd records, as in milestone 1, plus a **format version byte** in a file header, `termAt(index)`, `lastIndex`/`lastTerm` and **`truncateFrom(index)`**, which a follower needs to delete a conflicting suffix. A new command type, `NOOP`, has no effect on the state machine (§4.4). The whole log is kept in memory until snapshots (milestone 6). `lastLogTerm` in `RequestVote` becomes the real term of the last entry.
+`LogEntry(index, term, command)`. A new class `RaftLog` replaces the use of `WriteAheadLog`: CRC32-checked, fsync'd records, as in milestone 1, plus a **format version byte** in a file header, `termAt(index)`, `lastIndex`/`lastTerm` and **`truncateFrom(index)`**, which a follower needs to delete a conflicting suffix. A new command type, `NOOP`, has no effect on the state machine (§4.4). The whole log is kept in memory until snapshots (milestone 6). `lastLogTerm` in `RequestVote` becomes the real term of the last entry (wired in step 4).
+
+What `RaftLog` does in detail:
+
+- **File:** a 5-byte header (magic `RLOG`, version `1`), then records `length | crc32 | index term type key value`.
+- **Appends** must continue the log: the next index, and a term not lower than the last one. A batch of entries from a leader is written with one fsync.
+- **`truncateFrom(index)`** cuts the file at the record's start offset (kept in memory per entry) and forces it to disk before returning. A crash between a truncate and the next append leaves a shorter log, which is safe: the leader sends the missing entries again.
+- **Recovery** drops a torn or bad-checksum tail, as in milestone 1. A missing or half-written header means an empty log. Anything that a crash cannot produce (a wrong magic number, for example a milestone-1 log; an unknown version; an index gap; a term going backwards) **refuses to open and leaves the file untouched**, so no data is silently thrown away.
+- Milestone-1 entries (`WriteAheadLog`) are read with term 0 until step 6 removes that path.
 
 ### 4.3 `AppendEntries` (follower side)
 
