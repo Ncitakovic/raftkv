@@ -1,11 +1,11 @@
-# A 3-node RaftKV cluster for watching leader election (milestone 2).
+# A 3-node RaftKV cluster: leader election and log replication.
 #
 #   docker compose -f docker-compose.cluster.yml up --build
 #
 # Each node has its own data volume, so its term and vote survive `docker stop` / `docker start`.
 # Nodes talk to each other on port 50052 (the Raft service); the client API is on 50051 inside each
-# container, published on the host as 50051 (a), 50061 (b) and 50071 (c). Writes are not replicated
-# yet (milestone 3): each node serves the key-value API from its own store.
+# container, published on the host as 50051 (a), 50061 (b) and 50071 (c). Only the leader serves
+# it; a follower answers FAILED_PRECONDITION with the leader's ID in the raftkv-leader-id trailer.
 
 x-raftkv: &raftkv
   # No shared image tag: three parallel builds of one tag collide. The layers are shared by the cache.
