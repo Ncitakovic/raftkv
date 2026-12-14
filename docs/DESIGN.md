@@ -216,7 +216,7 @@ Before PreVote and these fixes, a leader restarted after 13 s took leadership ba
 
 **Logging.** slf4j-simple with timestamps (`HH:mm:ss.SSS`), so election timing can be read from the logs.
 
-## 4. Milestone 3: log replication (in progress)
+## 4. Milestone 3: log replication (done)
 
 Goal: a write acknowledged to a client is stored on a majority and is never lost; every node applies the same commands in the same order; reads return the latest acknowledged data.
 
@@ -334,11 +334,13 @@ Each step is a branch `milestone-3/<step-name>` and a pull request.
 | 4 | `leader-replication` | `nextIndex`/`matchIndex`, `NOOP`, `propose`, commit rule, apply, failing futures on step-down | a lagging follower catches up; commit only on a majority; only current-term entries are counted |
 | 5 | `replication-sim` | Client writes in `SimulatedCluster`; after every step check **Log Matching**, **State Machine Safety**, **Leader Completeness** and "an acknowledged write never disappears" | old leader with a divergent suffix rejoins; minority leader cannot commit; Figure 8; step-down after majority replication (§4.5); 50 seeds each; mutation checks |
 | 6 | `client-path` | `KeyValueService` through Raft, one-member cluster, leader hint, ReadIndex | a new leader does not serve reads before its `NOOP` commits; write on the leader, read on the next leader |
-| 7 | `cluster-run` | Docker check, README, `docs/milestone-3-explained.sr.md` | manual: write, stop the leader, read from the new one; load check (§4.9) |
+| 7 | `cluster-run` | Docker check, README, `docs/milestone-3-explained.sr.md` | manual: write, stop the leader, read from the new one; load check (§4.9). **Done:** see below |
+
+**Step 7, manual Docker check** (3 of 3 runs passed, each on a fresh cluster): write `x=1` on the leader; a follower answers `FAILED_PRECONDITION` with `raftkv-leader-id`; stop the leader; the new leader reads `x=1`; write `x=2`; restart the old leader, which then names the new leader; stop the new leader; the leader of the remaining two (in all 3 runs, the old leader) reads `x=2`, a write made while it was down. On this Windows host, Hyper-V had reserved ports 50060–50159, so the check used host ports 55051/55061/55071 through a compose override; the README says how.
 
 ### 4.9 Known limits and future work
 
-- **fsync on the Raft thread.** One fsync per write runs on the thread that also sends heartbeats, so under load a heartbeat can be late and start a needless election. Step 7 measures it: 1000 `Put`s in a row on the Docker cluster, then a check that the logs show no new `became CANDIDATE`. The result goes into `milestone-3-explained.sr.md`; if elections do happen, it becomes a known limit for milestone 6 (group commit, fsync off the Raft thread).
+- **fsync on the Raft thread.** One fsync per write runs on the thread that also sends heartbeats, so under load a heartbeat can be late and start a needless election. Step 7 measured it: 1000 `Put`s in a row from one client against the leader of the Docker cluster (Docker Desktop on Windows), 3 times on a fresh cluster. Result: 0 failures, about 52 writes/s, p50 17.5 ms, p99 37 ms, max 390 ms (the first call); **no new `became CANDIDATE`** (every role change was in the startup election; the term stayed 1). So it is not a problem at this load, but throughput is bounded by one fsync per write on leader and follower in turn; group commit and fsync off the Raft thread stay on the list for milestone 6.
 - **Duplicate writes on retry**: client IDs and sequence numbers.
 - **Advertised client address**: `RAFTKV_ADVERTISED_ADDRESS`, so the leader hint can carry an address a client can dial, not only a node ID.
 - **Whole log in memory**: snapshots and compaction in milestone 6.

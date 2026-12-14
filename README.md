@@ -6,7 +6,7 @@ A replicated key-value store in Java, built step by step on the [Raft consensus 
 
 The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes when a minority of nodes crash or get cut off from the network, **without ever losing a write it has acknowledged**. The project is a learning vehicle for distributed-systems fundamentals: consensus, replication, durability, failure detection, and testing under failure.
 
-> **Status: work in progress — milestones 1 and 2 of 6 complete.** Today a cluster elects a leader with Raft and replicates every write through the Raft log; milestone 3 (log replication) is being finished. See the [roadmap](#roadmap).
+> **Status: work in progress — milestones 1–3 of 6 complete.** A 3-node cluster elects a leader with Raft, replicates every write to a majority before acknowledging it, and serves linearizable reads. Fault-injection testing comes next. See the [roadmap](#roadmap).
 
 ## What works today
 
@@ -101,7 +101,22 @@ Stop and remove everything, including the data volumes:
 docker compose -f docker-compose.cluster.yml down -v
 ```
 
-The client API is published on ports 50051 (a), 50061 (b) and 50071 (c). Only the leader serves it; the followers answer with `FAILED_PRECONDITION` and the leader's ID.
+The client API is published on ports 50051 (a), 50061 (b) and 50071 (c). Only the leader serves it. With [grpcurl](https://github.com/fullstorydev/grpcurl) (here `a` is the leader; values are bytes, so JSON shows them in base64: `MQ==` is `1`):
+
+```bash
+grpcurl -plaintext -d '{"key":"x","value":"MQ=="}' localhost:50051 raftkv.v1.KeyValue/Put
+#   { "index": "2" }                       # index 1 is the leader's NOOP
+
+grpcurl -plaintext -v -d '{"key":"x"}' localhost:50061 raftkv.v1.KeyValue/Get
+#   raftkv-leader-id: a                    # b is a follower: it names the leader
+#   Code: FailedPrecondition
+
+docker stop raftkv-a                     # b or c takes over; say b
+grpcurl -plaintext -d '{"key":"x"}' localhost:50061 raftkv.v1.KeyValue/Get
+#   { "found": true, "value": "MQ==" }     # the acknowledged write survived
+```
+
+> **Windows:** if `up` fails with `ports are not available ... 50061`, Hyper-V has reserved that port range (`netsh int ipv4 show excludedportrange protocol=tcp`). Change the host ports in the compose file, e.g. to 55051/55061/55071.
 
 ## Architecture
 
@@ -132,8 +147,8 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 |---|-----------|--------|
 | 1 | Single-node store: gRPC API, write-ahead log, crash recovery, Docker, CI | ✅ Done |
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
-| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader | 🔨 In progress (step 6 of 7 done) |
-| 4 | Fault-injection test suite: kill nodes, partition the network, check no acknowledged write is lost | ⏳ Planned |
+| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
+| 4 | Fault-injection test suite: kill nodes, partition the network, check no acknowledged write is lost | 🔨 Next |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes | ⏳ Planned |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
 
