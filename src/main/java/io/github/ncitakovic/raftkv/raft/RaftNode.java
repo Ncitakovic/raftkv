@@ -118,6 +118,13 @@ public final class RaftNode {
     private final Map<String, Long> nextIndex = new HashMap<>();
     private final Map<String, Long> matchIndex = new HashMap<>();
     private final NavigableMap<Long, CompletableFuture<Applied>> pending = new TreeMap<>();
+    // ReadIndex: every AppendEntries this node sends gets a number; per peer, the highest number it
+    // answered in this term. A read is confirmed by answers to requests sent after it arrived.
+    private long requestSeq;
+    private final Map<String, Long> answeredSeq = new HashMap<>();
+    private final List<PendingRead> pendingReads = new ArrayList<>();
+
+    private record PendingRead(long readIndex, long afterSeq, CompletableFuture<Long> result) {}
 
     private volatile RaftStatus status;
     private volatile long publishedCommitIndex;
@@ -158,7 +165,10 @@ public final class RaftNode {
         this.status = new RaftStatus(Role.FOLLOWER, state.currentTerm(), Optional.empty());
     }
 
-    /** Starts as a follower in the persisted term, with a fresh election timeout. */
+    /**
+     * Starts as a follower in the persisted term, with a fresh election timeout. A single-node
+     * cluster does not wait for it: nobody else could lead, so it becomes leader at once.
+     */
     public void start() {
         scheduler.execute(() -> {
             if (started || stopped) {
@@ -168,7 +178,11 @@ public final class RaftNode {
             role = Role.FOLLOWER;
             publishStatus();
             logRoleChange();
-            resetElectionTimer();
+            if (peerIds.isEmpty()) {
+                onElectionTimeout();
+            } else {
+                resetElectionTimer();
+            }
         });
     }
 
@@ -192,6 +206,78 @@ public final class RaftNode {
     /** Highest log index applied to the state machine; may lag the Raft thread slightly. */
     public long lastApplied() {
         return publishedLastApplied;
+    }
+
+    // ---- linearizable reads (ReadIndex) ----
+
+    /**
+     * ReadIndex (Ongaro thesis §6.4): completes with an index such that reading the state machine
+     * now returns every write acknowledged before this call, never older data. Steps:
+     *
+     * <ol>
+     *   <li>Only a leader that has committed an entry of its own term (its NOOP) knows the latest commit
+     *       index (Raft paper §8); before that the future fails with {@link LeaderNotReadyException}.
+     *   <li>The read index is the current commit index.
+     *   <li>The leader confirms it is still leader: a majority (itself included) answers an
+     *       AppendEntries sent after this call, in its term. A deposed leader that has not noticed
+     *       yet cannot get that, so it never answers from stale data.
+     *   <li>The future completes once the state machine has applied the read index.
+     * </ol>
+     *
+     * Fails with {@link NotLeaderException} on a follower or if the leader steps down first, and with
+     * {@link IllegalStateException} if the node is not running. A read has no side effects, so the
+     * client may always retry it.
+     */
+    public CompletableFuture<Long> readIndex() {
+        CompletableFuture<Long> result = new CompletableFuture<>();
+        scheduler.execute(() -> {
+            if (!running(result)) {
+                return;
+            }
+            if (role != Role.LEADER) {
+                result.completeExceptionally(new NotLeaderException(selfId, Optional.ofNullable(leaderId)));
+                return;
+            }
+            if (raftLog.termAt(commitIndex) != state.currentTerm()) {
+                result.completeExceptionally(new LeaderNotReadyException(
+                        "leader " + selfId + " has not committed an entry of term " + state.currentTerm() + " yet"));
+                return;
+            }
+            pendingReads.add(new PendingRead(commitIndex, requestSeq, result));
+            if (peerIds.isEmpty()) {
+                confirmReads(); // a majority of one: itself
+            } else {
+                sendAppendEntriesToAll();
+            }
+        });
+        return result;
+    }
+
+    /** Completes the reads that a majority has confirmed and the state machine has caught up with. */
+    private void confirmReads() {
+        var it = pendingReads.iterator();
+        while (it.hasNext()) {
+            PendingRead read = it.next();
+            int confirmed = 1; // this leader
+            for (String peer : peerIds) {
+                if (answeredSeq.getOrDefault(peer, 0L) > read.afterSeq()) {
+                    confirmed++;
+                }
+            }
+            if (confirmed >= majority && lastApplied >= read.readIndex()) {
+                it.remove();
+                read.result().complete(read.readIndex());
+            }
+        }
+    }
+
+    private void failReads(Exception reason) {
+        List<PendingRead> waiting = new ArrayList<>(pendingReads);
+        pendingReads.clear();
+        answeredSeq.clear();
+        for (PendingRead read : waiting) {
+            read.result().completeExceptionally(reason);
+        }
     }
 
     // ---- client proposals ----
@@ -360,6 +446,7 @@ public final class RaftNode {
             nextIndex.clear();
             matchIndex.clear();
             failPending("node " + selfId + " stepped down before the entry was committed");
+            failReads(new NotLeaderException(selfId, Optional.ofNullable(newLeaderId)));
         }
         if (electionTimer == null) {
             resetElectionTimer();
@@ -524,11 +611,12 @@ public final class RaftNode {
             request.addEntries(EntryCodec.toProto(entry));
         }
         AppendEntriesRequest built = request.build();
+        long seq = ++requestSeq;
         send(() -> transport.appendEntries(peer, built),
-                (response, error) -> onAppendEntriesResponse(peer, term, response, error));
+                (response, error) -> onAppendEntriesResponse(peer, term, seq, response, error));
     }
 
-    private void onAppendEntriesResponse(String peer, long requestTerm, AppendEntriesResponse response,
+    private void onAppendEntriesResponse(String peer, long requestTerm, long seq, AppendEntriesResponse response,
             Throwable error) {
         if (stopped) {
             return;
@@ -549,6 +637,9 @@ public final class RaftNode {
         if (role != Role.LEADER || state.currentTerm() != requestTerm) {
             return;
         }
+        // Any answer in our term, accepted or not, shows the peer still saw us as its leader.
+        answeredSeq.merge(peer, seq, Math::max);
+        confirmReads();
         long next = nextIndex.get(peer);
         long match = matchIndex.get(peer);
         if (response.getSuccess()) {
@@ -614,6 +705,9 @@ public final class RaftNode {
         }
         publishedCommitIndex = commitIndex;
         publishedLastApplied = lastApplied;
+        if (!pendingReads.isEmpty()) {
+            confirmReads();
+        }
     }
 
     private void failPending(String reason) {
@@ -724,6 +818,7 @@ public final class RaftNode {
         cancelElectionTimer();
         cancelHeartbeatTimer();
         failPending(reason);
+        failReads(new IllegalStateException(reason));
     }
 
     private void publishStatus() {

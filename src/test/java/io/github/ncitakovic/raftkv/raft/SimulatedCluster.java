@@ -48,6 +48,7 @@ import java.util.stream.Collectors;
  *
  * <p><b>Clients.</b> {@link #propose} sends a command to one node, as a client would. Every write that
  * completes successfully is recorded as <i>acknowledged</i>.
+ * {@link #read} reads through ReadIndex, as the client API does.
  *
  * <p><b>Invariants checked after every task</b> (every timer, RPC and response; Raft paper, Figure 3):
  *
@@ -63,6 +64,8 @@ import java.util.stream.Collectors;
  *   <li><b>Leader Completeness</b>: every leader's log holds every committed entry.
  *   <li><b>Acknowledged writes are committed</b>: a write a client was told succeeded is the
  *       committed entry at its index, so by the rules above it can never disappear.
+ *   <li><b>Reads are linearizable</b>: a read that succeeds has a read index at or above every write
+ *       acknowledged before it was sent, and the state machine it reads has applied that index.
  * </ul>
  */
 final class SimulatedCluster implements AutoCloseable {
@@ -93,6 +96,7 @@ final class SimulatedCluster implements AutoCloseable {
     private final List<Map.Entry<String, LogEntry>> recentlyApplied = new ArrayList<>();
     private final TreeMap<Long, Command> acknowledged = new TreeMap<>();
     private final List<Map.Entry<Long, Command>> newlyAcknowledged = new ArrayList<>();
+    private final List<String> readViolations = new ArrayList<>();
 
     private record Member(RaftNode node, PersistentState state, RaftLog raftLog, KvStateMachine stateMachine) {}
 
@@ -355,6 +359,28 @@ final class SimulatedCluster implements AutoCloseable {
         return result.join().index();
     }
 
+    /**
+     * Reads {@code key} on {@code id} through ReadIndex, as the client API does. When it succeeds, it is
+     * checked against every write acknowledged before this call.
+     */
+    CompletableFuture<Optional<byte[]>> read(String id, String key) {
+        long acknowledgedBefore = Math.max(
+                acknowledged.isEmpty() ? 0 : acknowledged.lastKey(),
+                newlyAcknowledged.stream().mapToLong(Map.Entry::getKey).max().orElse(0));
+        KvStateMachine stateMachine = stateMachine(id);
+        return node(id).readIndex().thenApply(readIndex -> {
+            if (readIndex < acknowledgedBefore) {
+                readViolations.add("read on " + id + " has read index " + readIndex + " below the acknowledged write "
+                        + acknowledgedBefore);
+            }
+            if (stateMachine.lastApplied() < readIndex) {
+                readViolations.add("read on " + id + " completed at read index " + readIndex + " but only "
+                        + stateMachine.lastApplied() + " is applied");
+            }
+            return stateMachine.get(key);
+        });
+    }
+
     /** Writes acknowledged to a client so far, by index. */
     Map<Long, Command> acknowledged() {
         return acknowledged;
@@ -421,6 +447,9 @@ final class SimulatedCluster implements AutoCloseable {
             acknowledged.put(ack.getKey(), ack.getValue());
         }
         newlyAcknowledged.clear();
+        if (!readViolations.isEmpty()) {
+            throw new AssertionError("Read not linearizable: " + readViolations + ": " + describe());
+        }
     }
 
     /** Two running nodes whose logs share an (index, term) are identical up to that index. */

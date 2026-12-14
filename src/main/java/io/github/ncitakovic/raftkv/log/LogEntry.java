@@ -6,8 +6,8 @@ import java.util.Objects;
  * A command together with its position in the log and the term in which a leader created it.
  *
  * <p>Raft compares logs by (term, index): two entries with the same index and term hold the same
- * command, and so do all entries before them (Log Matching). Entries of the milestone-1 log
- * ({@link WriteAheadLog}) carry no term and are read with term 0.
+ * command, and so do all entries before them (Log Matching).
+ * Entries created by a leader have term 1 or higher.
  */
 public record LogEntry(long index, long term, Command command) {
 

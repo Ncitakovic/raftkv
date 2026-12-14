@@ -342,6 +342,118 @@ class RaftNodeReplicationTest {
                 "the node has stopped");
     }
 
+    // ---- reads (ReadIndex) ----
+
+    @Test
+    void newLeaderDoesNotServeReadsBeforeItsNoopIsCommitted() {
+        startLeader();
+        assertEquals(0, node.commitIndex());
+
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+
+        assertInstanceOf(LeaderNotReadyException.class, failure(read).getCause());
+    }
+
+    @Test
+    void readIsAnsweredOnlyAfterAMajorityConfirmsTheLeadershipAgain() throws Exception {
+        startLeader();
+        replyAppend("n2", true, 1, 0); // NOOP committed
+        int sentBefore = transport.appendEntries().size();
+
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+        assertEquals(sentBefore + 2, transport.appendEntries().size(), "a heartbeat round at once");
+        assertFalse(read.isDone());
+
+        replyAppend("n3", false, 0, 1); // a rejection in our term still confirms the leadership
+        assertEquals(1L, done(read));
+    }
+
+    @Test
+    void answersToRequestsSentBeforeTheReadDoNotConfirmIt() throws Exception {
+        startLeader();
+        replyAppend("n2", true, 1, 0);
+        scheduler.advance(HEARTBEAT); // heartbeats to n2 and n3, still unanswered
+
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+        replyFirstPendingAppend("n3", true, 1, 0); // the older heartbeat
+        assertFalse(read.isDone(), "that heartbeat left before the read arrived");
+
+        replyAppend("n3", true, 1, 0); // the one sent for the read
+        assertEquals(1L, done(read));
+    }
+
+    @Test
+    void readIndexIsTheCommitIndexWhenTheReadArrives() throws Exception {
+        startLeader();
+        replyAppend("n2", true, 1, 0);
+        CompletableFuture<Applied> put = node.propose(Command.put("a", bytes("1")));
+        scheduler.runPending();
+        replyAppend("n2", true, 2, 0);
+        assertTrue(put.isDone());
+
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+        replyAppend("n2", true, 2, 0);
+
+        assertEquals(2L, done(read));
+        assertTrue(stateMachine.lastApplied() >= 2);
+    }
+
+    @Test
+    void deposedLeaderFailsItsWaitingReadWithNotLeader() {
+        startLeader();
+        replyAppend("n2", true, 1, 0);
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+
+        // n2 has moved on to a newer term: the answer deposes us instead of confirming the read.
+        var sent = lastSentTo("n2");
+        sent.reply().complete(AppendEntriesResponse.newBuilder().setTerm(sent.request().getTerm() + 1).build());
+        scheduler.runPending();
+
+        assertInstanceOf(NotLeaderException.class, failure(read).getCause());
+        assertEquals(Role.FOLLOWER, node.status().role());
+    }
+
+    @Test
+    void readOnAFollowerFailsWithTheLeaderAsHint() throws Exception {
+        startNode(List.of("n2", "n3"));
+        appendFrom("n2", 1, 0, 0, 0);
+
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+
+        NotLeaderException e = assertInstanceOf(NotLeaderException.class, failure(read).getCause());
+        assertEquals(Optional.of("n2"), e.leaderId());
+    }
+
+    @Test
+    void singleNodeLeadsAtOnceAndServesReadsWithoutWaiting() throws Exception {
+        startNode(List.of());
+        assertEquals(Role.LEADER, node.status().role(), "no election timeout to wait out");
+
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+
+        assertEquals(1L, done(read));
+    }
+
+    @Test
+    void stoppedLeaderFailsItsWaitingRead() {
+        startLeader();
+        replyAppend("n2", true, 1, 0);
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+
+        node.stop();
+        scheduler.runPending();
+
+        assertInstanceOf(IllegalStateException.class, failure(read).getCause());
+    }
+
     // ---- helpers ----
 
     private void startNode(List<String> peers) {

@@ -4,7 +4,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.Function;
 
 /**
@@ -17,6 +16,8 @@ import java.util.function.Function;
 public record ClusterConfig(String nodeId, int raftPort, Map<String, String> peers) {
 
     public static final int DEFAULT_RAFT_PORT = 50052;
+    /** Node ID of a single node when {@code RAFTKV_NODE_ID} is not set. */
+    public static final String DEFAULT_SINGLE_NODE_ID = "node";
 
     public ClusterConfig {
         Objects.requireNonNull(nodeId, "nodeId");
@@ -34,17 +35,18 @@ public record ClusterConfig(String nodeId, int raftPort, Map<String, String> pee
 
     /**
      * Reads {@code RAFTKV_NODE_ID}, {@code RAFTKV_PEERS} and {@code RAFTKV_RAFT_PORT}. Without
-     * {@code RAFTKV_PEERS} the node runs alone, without Raft, and this returns empty.
+     * {@code RAFTKV_PEERS} the node is a one-member Raft cluster: no peers, and {@code RAFTKV_NODE_ID}
+     * is optional (default {@value #DEFAULT_SINGLE_NODE_ID}).
      *
      * @param env looks up an environment variable ({@code System::getenv} in production)
      * @throws IllegalArgumentException if the variables are set but invalid
      */
-    public static Optional<ClusterConfig> fromEnv(Function<String, String> env) {
+    public static ClusterConfig fromEnv(Function<String, String> env) {
         String peers = trimmed(env.apply("RAFTKV_PEERS"));
-        if (peers == null) {
-            return Optional.empty();
-        }
         String nodeId = trimmed(env.apply("RAFTKV_NODE_ID"));
+        if (peers == null) {
+            return new ClusterConfig(nodeId == null ? DEFAULT_SINGLE_NODE_ID : nodeId, DEFAULT_RAFT_PORT, Map.of());
+        }
         if (nodeId == null) {
             throw new IllegalArgumentException("RAFTKV_PEERS is set, so RAFTKV_NODE_ID is required");
         }
@@ -55,7 +57,12 @@ public record ClusterConfig(String nodeId, int raftPort, Map<String, String> pee
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("RAFTKV_RAFT_PORT is not a number: " + port, e);
         }
-        return Optional.of(new ClusterConfig(nodeId, raftPort, parsePeers(peers)));
+        return new ClusterConfig(nodeId, raftPort, parsePeers(peers));
+    }
+
+    /** True if this node is the only member: it needs no node-to-node service. */
+    public boolean singleNode() {
+        return peers.isEmpty();
     }
 
     /** Parses {@code "b=raftkv-b:50052,c=raftkv-c:50052"} into {@code {b=raftkv-b:50052, c=raftkv-c:50052}}. */

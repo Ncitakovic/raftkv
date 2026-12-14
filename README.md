@@ -6,18 +6,19 @@ A replicated key-value store in Java, built step by step on the [Raft consensus 
 
 The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes when a minority of nodes crash or get cut off from the network, **without ever losing a write it has acknowledged**. The project is a learning vehicle for distributed-systems fundamentals: consensus, replication, durability, failure detection, and testing under failure.
 
-> **Status: work in progress — milestones 1 and 2 of 6 complete.** Today RaftKV is a durable store with a gRPC API, and a cluster of nodes elects a leader with Raft. Log replication comes next: until then, every node serves the key-value API from its own data. See the [roadmap](#roadmap).
+> **Status: work in progress — milestones 1 and 2 of 6 complete.** Today a cluster elects a leader with Raft and replicates every write through the Raft log; milestone 3 (log replication) is being finished. See the [roadmap](#roadmap).
 
 ## What works today
 
 - **Leader election (Raft)**: nodes exchange `RequestVote`/`AppendEntries` over gRPC ([`raft.proto`](src/main/proto/raft.proto)), elect one leader per term with randomized timeouts, and replace a failed leader in about 0.25 s. The term and vote are fsync'd before any reply. PreVote keeps a restarted or reconnected node from disrupting a healthy leader.
 - **Simulation tests**: 3-node clusters in one JVM on a fake clock, with crashes, restarts, partitions and client writes, 50 seeds per scenario. After every step they check the Raft safety properties: one leader per term, Log Matching, committed entries never change, State Machine Safety, Leader Completeness, and that acknowledged writes are committed. Includes the Raft paper's Figure 8 case.
+- **Log replication (Raft)**: every `Put`/`Delete` goes through the leader's log and is acknowledged only after a majority has fsync'd it and it is applied. A follower answers `FAILED_PRECONDITION` with the leader's ID in the `raftkv-leader-id` trailer. A write whose leader changed before it committed gets `UNAVAILABLE` "outcome unknown", never a false "failed".
+- **Linearizable reads (ReadIndex)**: `Get` is answered by the leader only after a majority confirms it still leads, and only once it has committed an entry of its own term, so a deposed leader never serves stale data.
 - **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services.
-- **Write-ahead log**: every write is appended to a checksummed log and `fsync`'d *before* it is acknowledged.
-- **Crash recovery**: on startup, the log is replayed to rebuild state. A torn or corrupted record at the tail (from a crash mid-write) is detected by CRC32 and truncated.
-- **Log + state machine split**: writes go *log → state machine → client*, the exact path a Raft leader will use, so replication slots in without changing the storage format.
+- **Durable Raft log**: entries are checksummed and `fsync`'d before a node acknowledges them. On startup a torn or corrupted tail (from a crash mid-write) is detected by CRC32 and cut; anything a crash cannot produce refuses to open instead of losing data.
+- **One code path**: without peers, a node is a one-member Raft cluster: same log, same commit and read path, with a majority of one.
 - **Container-ready**: multi-stage Docker image running as a non-root user, configured by environment variables.
-- **Tests**: log recovery (torn and corrupted records), state-machine determinism, restart durability, and concurrent writers.
+- **Tests**: log recovery (torn and corrupted records), one test per Raft rule (votes, `AppendEntries`, commit, ReadIndex), every gRPC status code, and a single-node server end to end over real gRPC, including a restart.
 
 ## Quick start
 
@@ -52,7 +53,7 @@ Restart the server (or the container) and the data is still there.
 |--------------------|----------|---------|
 | `RAFTKV_PORT`      | `50051`  | Client gRPC port (`KeyValue` API) |
 | `RAFTKV_DATA_DIR`  | `./data` | Directory holding the log and the Raft state (`raft-state`) |
-| `RAFTKV_PEERS`     | (unset)  | Other cluster members, e.g. `b=raftkv-b:50052,c=raftkv-c:50052`. Unset: a single node without Raft |
+| `RAFTKV_PEERS`     | (unset)  | Other cluster members, e.g. `b=raftkv-b:50052,c=raftkv-c:50052`. Unset: a one-member Raft cluster |
 | `RAFTKV_NODE_ID`   | (unset)  | This node's ID; required with `RAFTKV_PEERS` |
 | `RAFTKV_RAFT_PORT` | `50052`  | Node-to-node gRPC port (`Raft` service) |
 
@@ -100,25 +101,27 @@ Stop and remove everything, including the data volumes:
 docker compose -f docker-compose.cluster.yml down -v
 ```
 
-Writes are not replicated yet (milestone 3): the client API is published on ports 50051 (a), 50061 (b) and 50071 (c), and each node serves its own data.
+The client API is published on ports 50051 (a), 50061 (b) and 50071 (c). Only the leader serves it; the followers answer with `FAILED_PRECONDITION` and the leader's ID.
 
 ## Architecture
 
 ```
-            ┌──────────────── RaftKV node ────────────────┐
- client ──► │ KeyValueService (gRPC, validation)          │
-   gRPC     │        │ write                  ▲ read      │
-            │        ▼                        │           │
-            │ WriteAheadLog ──apply──► KvStateMachine     │
-            │ (append + fsync)          (in-memory map)   │
-            └──────────────────────────────────────────────┘
+            ┌──────────────────── RaftKV node ─────────────────────┐
+ client ──► │ KeyValueService (gRPC, validation, status codes)     │
+   gRPC     │        │ propose                    ▲ readIndex      │
+            │        ▼                            │                │
+            │ RaftNode (one thread) ──commit──► KvStateMachine     │
+            │   │  RaftLog (append + fsync)       (in-memory map)  │
+            │   ▼                                                  │
+            │ AppendEntries / RequestVote ◄──► other nodes (gRPC)  │
+            └──────────────────────────────────────────────────────┘
 ```
 
 | Package    | Responsibility |
 |------------|----------------|
-| `log`      | `Command`, `LogEntry`, and `WriteAheadLog`: the durable, checksummed, append-only log. Will become the Raft log. |
-| `store`    | `KvStateMachine` (deterministic apply of entries, in order, exactly once) and `DurableKvStore` (single-node write path). |
-| `raft`     | Leader election: `RaftNode` (follower → pre-candidate → candidate → leader, on one thread), `VoteHandler` (vote rules), `PersistentState` (durable term and vote), `Scheduler` (the Raft thread and clock), `ClusterConfig`. |
+| `log`      | `Command`, `LogEntry`, and `RaftLog`: the durable, checksummed Raft log, with `truncateFrom` for conflicting suffixes. |
+| `store`    | `KvStateMachine` (deterministic apply of entries, in order, exactly once) and `RaftKvStore` (writes through `propose`, reads through ReadIndex). |
+| `raft`     | `RaftNode` (election, replication, commit, apply and ReadIndex, all on one thread), `VoteHandler` and `AppendEntriesHandler` (the receiver rules), `PersistentState` (durable term and vote), `Scheduler` (the Raft thread and clock), `ClusterConfig`. |
 | `server`   | `KeyValueService`: gRPC endpoints, input limits, mapping failures to gRPC status codes. `RaftService` and `GrpcRaftTransport`: node-to-node RPCs. |
 
 The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs/DESIGN.md)**.
@@ -129,7 +132,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 |---|-----------|--------|
 | 1 | Single-node store: gRPC API, write-ahead log, crash recovery, Docker, CI | ✅ Done |
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
-| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader | 🔨 In progress (step 5 of 7 done) |
+| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader | 🔨 In progress (step 6 of 7 done) |
 | 4 | Fault-injection test suite: kill nodes, partition the network, check no acknowledged write is lost | ⏳ Planned |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes | ⏳ Planned |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
