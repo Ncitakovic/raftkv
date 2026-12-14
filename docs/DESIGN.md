@@ -241,7 +241,7 @@ What `RaftLog` does in detail:
 - **Recovery** drops a torn or bad-checksum tail, as in milestone 1. A missing or half-written header means an empty log. Anything that a crash cannot produce (a wrong magic number, for example a milestone-1 log; an unknown version; an index gap; a term going backwards) **refuses to open and leaves the file untouched**, so no data is silently thrown away.
 - Milestone-1 entries (`WriteAheadLog`) are read with term 0 until step 6 removes that path.
 
-### 4.3 `AppendEntries` (follower side)
+### 4.3 `AppendEntries` (follower side) (done)
 
 **Wire format (done).** `AppendEntriesRequest` gains `prev_log_index`, `prev_log_term`, `entries` and `leader_commit`. An `Entry` carries `term`, a `CommandType` (`PUT`, `DELETE`, `NOOP`; `UNSPECIFIED` is rejected) and key/value, but **no index**: entries sit at `prev_log_index + 1, + 2, ...`, so the index cannot disagree with the position. `AppendEntriesResponse` gains `match_index` (on success: `prev_log_index + entries`, so the leader never has to remember what a request carried, and a late reply cannot lower `matchIndex` because the leader only raises it) and `conflict_index` (on a failed check: where the leader should try next). `EntryCodec` converts between `Entry` and `LogEntry`.
 
@@ -251,6 +251,14 @@ The leader sends `(term, leaderId, prevLogIndex, prevLogTerm, entries[], leaderC
 2. For each incoming entry: if an entry at the same index has a different term, **delete it and everything after it**, then append. An entry that is already there with the same term is kept. A delayed or repeated request must never delete entries; deletion happens only on a real conflict.
 3. The new entries are **fsync'd before the reply**, like the term and the vote.
 4. `commitIndex = min(leaderCommit, index of the last new entry)`.
+
+As built (`AppendEntriesHandler`; the term checks stay in `RaftNode`, which wires the handler in step 4):
+
+- **`matchIndex` is `prev_log_index + entries`, not the follower's last index.** Entries after it may be leftovers from a deposed leader that the current leader has not checked yet. They are neither reported as matching nor committed. In the same way, the commit index is `max(old, min(leader_commit, matchIndex))`, so it never goes down.
+- **`conflict_index`**: the follower's last index + 1 if its log is too short, otherwise the first index of its term at `prev_log_index`.
+- **Malformed requests** are rejected with `conflict_index = 0` and the log untouched: an entry with no type or no term, terms going down, an entry from a term after the leader's, a `prev_log_term` for index 0.
+- **A committed entry is never deleted.** If a request would delete one, that can only be a bug elsewhere; the handler throws instead of losing an acknowledged write.
+- **Mutation check:** deleting on every overlap (without comparing terms) fails the delayed-request test, and reporting the last index as `matchIndex` fails 2 tests.
 
 ### 4.4 Replication and commit (leader side)
 
