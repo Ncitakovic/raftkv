@@ -6,19 +6,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class ClusterConfigTest {
 
-    private static Optional<ClusterConfig> fromEnv(Map<String, String> env) {
+    private static ClusterConfig fromEnv(Map<String, String> env) {
         return ClusterConfig.fromEnv(env::get);
     }
 
     @Test
-    void withoutPeersTheNodeRunsAlone() {
-        assertTrue(fromEnv(Map.of()).isEmpty());
-        assertTrue(fromEnv(Map.of("RAFTKV_NODE_ID", "a", "RAFTKV_PEERS", "  ")).isEmpty());
+    void withoutPeersTheNodeIsAOneMemberCluster() {
+        ClusterConfig alone = fromEnv(Map.of());
+        assertTrue(alone.singleNode());
+        assertEquals(ClusterConfig.DEFAULT_SINGLE_NODE_ID, alone.nodeId());
+
+        ClusterConfig named = fromEnv(Map.of("RAFTKV_NODE_ID", "a", "RAFTKV_PEERS", "  "));
+        assertTrue(named.singleNode());
+        assertEquals("a", named.nodeId());
     }
 
     @Test
@@ -26,7 +30,7 @@ class ClusterConfigTest {
         ClusterConfig config = fromEnv(Map.of(
                 "RAFTKV_NODE_ID", "a",
                 "RAFTKV_PEERS", "c=raftkv-c:50052, b=raftkv-b:50052",
-                "RAFTKV_RAFT_PORT", "6000")).orElseThrow();
+                "RAFTKV_RAFT_PORT", "6000"));
 
         assertEquals("a", config.nodeId());
         assertEquals(6000, config.raftPort());
@@ -36,7 +40,7 @@ class ClusterConfigTest {
 
     @Test
     void raftPortDefaultsTo50052() {
-        ClusterConfig config = fromEnv(Map.of("RAFTKV_NODE_ID", "a", "RAFTKV_PEERS", "b=localhost:7000")).orElseThrow();
+        ClusterConfig config = fromEnv(Map.of("RAFTKV_NODE_ID", "a", "RAFTKV_PEERS", "b=localhost:7000"));
         assertEquals(50052, config.raftPort());
     }
 

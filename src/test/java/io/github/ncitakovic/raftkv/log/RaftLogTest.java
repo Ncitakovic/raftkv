@@ -264,9 +264,7 @@ class RaftLogTest {
     @Test
     void fileThatIsNotARaftLogIsRefusedAndLeftUntouched() throws IOException {
         // For example the milestone-1 log, which starts with a record length.
-        try (WriteAheadLog wal = WriteAheadLog.open(file())) {
-            wal.append(Command.put("a", bytes("1")));
-        }
+        Files.write(file(), ByteBuffer.allocate(16).putInt(8).putInt(0x1234_5678).putLong(1).array());
         byte[] before = Files.readAllBytes(file());
         IOException e = assertThrows(IOException.class, () -> RaftLog.open(file()));
         assertTrue(e.getMessage().contains("not a RaftKV Raft log"), e.getMessage());

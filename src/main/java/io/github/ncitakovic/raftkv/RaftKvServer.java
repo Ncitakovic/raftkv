@@ -9,14 +9,15 @@ import io.github.ncitakovic.raftkv.raft.RaftNode;
 import io.github.ncitakovic.raftkv.server.GrpcRaftTransport;
 import io.github.ncitakovic.raftkv.server.KeyValueService;
 import io.github.ncitakovic.raftkv.server.RaftService;
-import io.github.ncitakovic.raftkv.store.DurableKvStore;
 import io.github.ncitakovic.raftkv.store.KvStateMachine;
+import io.github.ncitakovic.raftkv.store.RaftKvStore;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionService;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Optional;
@@ -31,15 +32,15 @@ import org.slf4j.LoggerFactory;
  *
  * <ul>
  *   <li>{@code RAFTKV_PORT}: client gRPC port (default 50051)
- *   <li>{@code RAFTKV_DATA_DIR}: directory for the log and the Raft state (default ./data)
+ *   <li>{@code RAFTKV_DATA_DIR}: directory for the Raft log and state (default ./data)
  *   <li>{@code RAFTKV_PEERS}: the other cluster members, e.g. {@code b=raftkv-b:50052,c=raftkv-c:50052}.
- *       Without it the server runs alone, without Raft, exactly as in milestone 1.
+ *       Without it the node is a one-member Raft cluster.
  *   <li>{@code RAFTKV_NODE_ID}: this node's ID (required with {@code RAFTKV_PEERS})
  *   <li>{@code RAFTKV_RAFT_PORT}: node-to-node gRPC port (default 50052)
  * </ul>
  *
- * <p>In a cluster, nodes elect a leader, but the key-value API is still served by every node from
- * its own local store: writes are not replicated until milestone 3.
+ * <p>Every write goes through the Raft log and is acknowledged once a majority stores it; every read
+ * goes through ReadIndex on the leader. A single node is the same code with a majority of one.
  */
 public final class RaftKvServer {
 
@@ -47,73 +48,84 @@ public final class RaftKvServer {
 
     /** Deadline of one node-to-node RPC; below the 150 ms minimum election timeout. */
     static final Duration RAFT_RPC_TIMEOUT = Duration.ofMillis(100);
+    /** How long a client write may take to commit, or a read to be confirmed. */
+    static final Duration CLIENT_TIMEOUT = Duration.ofSeconds(5);
+    /** The milestone-1 log. It has no terms, so it cannot become the Raft log; it is kept, not read. */
+    static final String MILESTONE_1_LOG = "raftkv.log";
 
     private final Server server;
-    private final DurableKvStore store;
+    private final Optional<Server> raftServer; // node-to-node service; none for a single node
     private final HealthStatusManager health = new HealthStatusManager();
-    private final Optional<RaftParts> raft;
+    private final RaftNode node;
+    private final RaftLog raftLog;
+    private final ExecutorScheduler scheduler;
+    private final GrpcRaftTransport transport;
 
-    /** Everything that exists only when the node is part of a cluster. */
-    private record RaftParts(RaftNode node, Server server, ExecutorScheduler scheduler, GrpcRaftTransport transport,
-            RaftLog raftLog) {}
-
-    /** A single node without Raft, as in milestone 1. */
-    public RaftKvServer(int port, Path dataDir) throws IOException {
-        this(port, dataDir, Optional.empty());
-    }
-
-    public RaftKvServer(int port, Path dataDir, Optional<ClusterConfig> cluster) throws IOException {
-        this.store = DurableKvStore.open(dataDir);
+    public RaftKvServer(int port, Path dataDir, ClusterConfig cluster) throws IOException {
+        warnAboutMilestoneOneLog(dataDir);
+        PersistentState state = PersistentState.open(dataDir);
+        this.raftLog = RaftLog.open(dataDir.resolve("raft-log"));
+        this.scheduler = ExecutorScheduler.singleThread("raft-" + cluster.nodeId());
+        this.transport = GrpcRaftTransport.connect(cluster.peers(), RAFT_RPC_TIMEOUT);
+        KvStateMachine stateMachine = new KvStateMachine();
+        this.node = new RaftNode(cluster.nodeId(), cluster.peers().keySet(), state, raftLog, stateMachine,
+                transport, scheduler, new SplittableRandom(), RaftConfig.defaults());
         this.server = ServerBuilder.forPort(port)
-                .addService(new KeyValueService(store))
+                .addService(new KeyValueService(new RaftKvStore(node, stateMachine), scheduler, CLIENT_TIMEOUT))
                 .addService(health.getHealthService())
                 .addService(ProtoReflectionService.newInstance())
                 .build();
-        this.raft = cluster.isEmpty() ? Optional.empty() : Optional.of(createRaft(cluster.get(), dataDir));
+        this.raftServer = cluster.singleNode()
+                ? Optional.empty()
+                : Optional.of(ServerBuilder.forPort(cluster.raftPort()).addService(new RaftService(node)).build());
     }
 
-    private RaftParts createRaft(ClusterConfig cluster, Path dataDir) throws IOException {
-        PersistentState state = PersistentState.open(dataDir);
-        // Until step 6 routes client writes through Raft, the Raft log holds only the leaders' NOOPs.
-        RaftLog raftLog = RaftLog.open(dataDir.resolve("raft-log"));
-        ExecutorScheduler scheduler = ExecutorScheduler.singleThread("raft-" + cluster.nodeId());
-        GrpcRaftTransport transport = GrpcRaftTransport.connect(cluster.peers(), RAFT_RPC_TIMEOUT);
-        RaftNode node = new RaftNode(cluster.nodeId(), cluster.peers().keySet(), state, raftLog,
-                new KvStateMachine(), transport, scheduler, new SplittableRandom(), RaftConfig.defaults());
-        Server raftServer = ServerBuilder.forPort(cluster.raftPort())
-                .addService(new RaftService(node))
-                .build();
-        return new RaftParts(node, raftServer, scheduler, transport, raftLog);
+    /**
+     * Logs a warning if the milestone-1 log is in {@code dataDir}. It is neither read nor deleted, so
+     * its data can still be recovered by hand.
+     *
+     * @return true if it is there
+     */
+    static boolean warnAboutMilestoneOneLog(Path dataDir) {
+        Path old = dataDir.resolve(MILESTONE_1_LOG);
+        if (!Files.exists(old)) {
+            return false;
+        }
+        log.warn("Found the milestone-1 log {}. It is ignored: data now lives in the Raft log (raft-log). "
+                + "The file is left in place.", old);
+        return true;
     }
 
     public void start() throws IOException {
-        server.start();
-        if (raft.isPresent()) {
-            raft.get().server().start();
-            raft.get().node().start();
-            log.info("Raft service listening on port {}", raft.get().server().getPort());
+        if (raftServer.isPresent()) {
+            raftServer.get().start();
+            log.info("Raft service listening on port {}", raftServer.get().getPort());
         }
+        node.start();
+        server.start();
         health.setStatus("", ServingStatus.SERVING);
-        log.info("RaftKV listening on port {} ({} keys, last index {})",
-                server.getPort(), store.size(), store.lastIndex());
+        log.info("RaftKV listening on port {} (Raft log: {} entries)", server.getPort(), raftLog.lastIndex());
+    }
+
+    /** The client port actually bound (useful with port 0). */
+    public int port() {
+        return server.getPort();
     }
 
     public void stop() throws InterruptedException, IOException {
         health.enterTerminalState();
         server.shutdown();
-        if (raft.isPresent()) {
-            RaftParts parts = raft.get();
-            parts.server().shutdown();
-            parts.node().stop();
-            parts.server().awaitTermination(5, TimeUnit.SECONDS);
-            parts.scheduler().close();
-            parts.transport().close();
-            parts.raftLog().close();
-        }
+        raftServer.ifPresent(Server::shutdown);
+        node.stop();
         if (!server.awaitTermination(10, TimeUnit.SECONDS)) {
             server.shutdownNow();
         }
-        store.close();
+        if (raftServer.isPresent()) {
+            raftServer.get().awaitTermination(5, TimeUnit.SECONDS);
+        }
+        scheduler.close();
+        transport.close();
+        raftLog.close();
         log.info("RaftKV stopped");
     }
 
@@ -121,10 +133,12 @@ public final class RaftKvServer {
         disableDnsCaching();
         int port = Integer.parseInt(env("RAFTKV_PORT", "50051"));
         Path dataDir = Path.of(env("RAFTKV_DATA_DIR", "data"));
-        Optional<ClusterConfig> cluster = ClusterConfig.fromEnv(System::getenv);
-        cluster.ifPresentOrElse(
-                c -> log.info("Starting node {} with peers {}", c.nodeId(), c.peers()),
-                () -> log.info("RAFTKV_PEERS not set: running as a single node without Raft"));
+        ClusterConfig cluster = ClusterConfig.fromEnv(System::getenv);
+        if (cluster.singleNode()) {
+            log.info("RAFTKV_PEERS not set: node {} runs as a one-member Raft cluster", cluster.nodeId());
+        } else {
+            log.info("Starting node {} with peers {}", cluster.nodeId(), cluster.peers());
+        }
 
         RaftKvServer node = new RaftKvServer(port, dataDir, cluster);
         node.start();

@@ -239,7 +239,7 @@ What `RaftLog` does in detail:
 - **Appends** must continue the log: the next index, and a term not lower than the last one. A batch of entries from a leader is written with one fsync.
 - **`truncateFrom(index)`** cuts the file at the record's start offset (kept in memory per entry) and forces it to disk before returning. A crash between a truncate and the next append leaves a shorter log, which is safe: the leader sends the missing entries again.
 - **Recovery** drops a torn or bad-checksum tail, as in milestone 1. A missing or half-written header means an empty log. Anything that a crash cannot produce (a wrong magic number, for example a milestone-1 log; an unknown version; an index gap; a term going backwards) **refuses to open and leaves the file untouched**, so no data is silently thrown away.
-- Milestone-1 entries (`WriteAheadLog`) are read with term 0 until step 6 removes that path.
+- Step 6 removed `WriteAheadLog` and `DurableKvStore`; `RaftLog` is the only log.
 
 ### 4.3 `AppendEntries` (follower side) (done)
 
@@ -276,7 +276,7 @@ As built:
 - **Commit.** The leader looks for the highest index `n > commitIndex` held by a majority, counting its own log, which is fsync'd before anything is sent. It stops at the first entry from an older term, because terms only go down towards the start of the log, so no older entry is ever counted directly.
 - **Commit index after a restart.** It is not stored. A restarted node starts with an empty state machine and re-applies the log from index 1 as it learns the commit index: a leader through its NOOP, a follower through `leader_commit`.
 - **Failures.** A proposal to a node that is not the leader fails with `NotLeaderException` (with the leader ID if known; nothing written). A proposal whose leader steps down or stops fails with `OutcomeUnknownException` (§4.5). If writing the log fails, the node stops. An AppendEntries that would delete a committed entry stops the node too, instead of losing an acknowledged write.
-- **Server wiring.** In cluster mode the server opens `raft-log` next to the term and vote, but client writes still go to `DurableKvStore` until step 6, so the Raft log holds only the leaders' NOOPs for now.
+- **Server wiring.** The server opens `raft-log` next to the term and vote; since step 6 every client write goes through it (§4.7).
 - **Tests.** `RaftNodeReplicationTest` has 17 tests: NOOP, majority commit, Figure 8 at the unit level, late and stale replies, catching up from `conflict_index`, batching, proposals on a leader, a follower and a single node, step-down and stop, follower apply, rebuilding after a restart, and refusing to delete a committed entry.
   - **Mutation check:** dropping the current-term rule fails the Figure 8 test, and not failing proposals on step-down fails the step-down test.
   - **Test harness:** `junit-platform.properties` now sets a 60 s timeout per test, so a future that a bug never completes fails the test instead of hanging the build. A mutation run did hang this way.
@@ -285,7 +285,7 @@ As built:
 
 The futures of pending writes fail when the leader steps down, but **that does not mean the write failed**: the entry may already be on a majority, and the next leader will then commit it. The client gets `UNAVAILABLE` with the message **"outcome unknown"**, never an error that says the write did not happen. A simulation test covers this: the leader steps down after replicating an entry to a majority but before answering the client, and the entry must exist on the new leader.
 
-### 4.6 Reads (ReadIndex)
+### 4.6 Reads (ReadIndex) (done)
 
 1. A leader serves reads only after it has **committed at least one entry from its own term** (its `NOOP`; Raft paper §8). Before that it does not know the full commit index, so `Get` returns `UNAVAILABLE`.
 2. It records `readIndex = commitIndex`.
@@ -294,12 +294,33 @@ The futures of pending writes fail when the leader steps down, but **that does n
 
 Lease-based reads are faster but depend on bounded clock drift; they stay a possible later optimization.
 
-### 4.7 Clients
+As built (step 6, `RaftNode.readIndex()`):
+
+- **Which answers confirm a read.** Every AppendEntries the leader sends gets a sequence number, and per peer the leader keeps the highest number answered in its current term. A read waits for answers to requests sent **after it arrived**: an answer to an older heartbeat may have been sent before a newer leader existed, so it proves nothing. Any answer in the leader's term counts, accepted or rejected: a peer that rejects for a log mismatch still treats the sender as its leader.
+- **No extra messages.** A read triggers one immediate round of AppendEntries (the same requests that carry entries and heartbeats); reads arriving together share it.
+- **Failures.** On a follower: `NotLeaderException` with the leader hint. Before the NOOP commits: `LeaderNotReadyException`. If the leader steps down while reads wait: `NotLeaderException`. A read changes nothing, so every failure is safe to retry.
+- **Single node.** With no peers, the leader is its own majority: it becomes leader as soon as it starts (no election timeout to wait out), and a read is confirmed at once.
+
+### 4.7 Clients (done)
 
 - `Put` and `Delete` go through `propose` and are answered after the entry is applied.
 - A follower answers with `FAILED_PRECONDITION` and `raftkv-leader-id` (§4.1).
 - A write that does not commit within the client timeout gets `UNAVAILABLE` ("outcome unknown").
 - Retrying a write after a timeout can apply it twice. The fix (client IDs with sequence numbers, deduplicated in the state machine) is future work (§4.9).
+
+As built (step 6). `KeyValueService` talks to a small `KvStore` interface (`write`, `read`); `RaftKvStore` implements it with `RaftNode.propose` and `RaftNode.readIndex` plus the `KvStateMachine`. The client timeout is 5 s. Status codes:
+
+| Situation | Status | Retry? |
+|---|---|---|
+| invalid key or value | `INVALID_ARGUMENT` | no |
+| this node is not the leader | `FAILED_PRECONDITION`, trailer `raftkv-leader-id` if the leader is known | yes, at the leader: nothing was written |
+| a write's leader stepped down, or the write did not commit within the timeout | `UNAVAILABLE`, "outcome unknown: ..." | with care: the write may still be applied |
+| a new leader has not committed its NOOP yet, or a read was not confirmed in time | `UNAVAILABLE` | yes: a read changes nothing |
+| the node has stopped (for example after a disk error) | `UNAVAILABLE` | yes, at another node |
+| anything unexpected | `INTERNAL`, no details (they go to the server log) | |
+
+- **One code path.** Without `RAFTKV_PEERS` the node is a one-member cluster (node ID `node`, or `RAFTKV_NODE_ID`) and runs no node-to-node service. Index 1 of a new log is the first leader's NOOP, so the first write gets index 2, not 1 as in milestone 1.
+- **The milestone-1 log** (`raftkv.log`), if present, is logged as a warning at startup and left untouched.
 
 ### 4.8 Steps
 
@@ -354,8 +375,18 @@ Each step is a branch `milestone-3/<step-name>` and a pull request.
 |---|---|
 | count replicas of old-term entries (drop the current-term rule) | Figure 8 fails **50/50**: "Leader … lacks committed entry", caught by Leader Completeness |
 | follower keeps a conflicting entry instead of deleting the suffix | **150/350** fail; the divergent-suffix scenario fails **50/50** with "Log Matching broken" |
+| (step 6) serve reads before the leader's NOOP commits | "read on the next leader" fails **44/50** with "Read not linearizable: read index … below the acknowledged write"; the unit test fails |
+| (step 6) answer reads without a confirmation round | "deposed leader" fails **50/50** with "Read not linearizable"; 4 unit tests fail |
+| (step 6) count answers to requests sent before the read | only the unit test `answersToRequestsSentBeforeTheReadDoNotConfirmIt` fails: in the simulation, a cut-off leader receives no answers at all, old or new |
 
 The first version of the divergent-suffix scenario had the new leader write exactly as many entries as the old leader's divergent suffix. The no-truncate mutation then broke "committed entries never change" but not Log Matching, because the follower appended nothing after its stale entries. One more write on the new side covers the textbook case (Raft paper, Figure 7): the leader's log is longer than the stale suffix.
+
+**Reads (step 6).** `read(id, key)` goes through ReadIndex like the client API. A 7th invariant, **reads are linearizable**, checks every read that succeeds: its read index is at or above every write acknowledged before the read was sent, and the state machine has applied that index. Two more scenarios (9 × 50 runs in total):
+
+| Scenario | What it shows |
+|---|---|
+| write, crash the leader, read on the next leader | the read returns the last acknowledged value; before its NOOP commits, the new leader answers "not ready" and the client retries |
+| leader cut off, the other side elects a leader and overwrites a key | the old leader, which still believes it leads, never answers the read from its stale map; after the heal the read fails with `NotLeaderException` |
 
 **Simulated network.** Whether a message is delivered is decided when it arrives, so a request sent across a cut link is still delivered if the link is healed within its 1–10 ms delay. Scenarios that need a cut-off node's messages to be lost wait 20 ms before healing.
 

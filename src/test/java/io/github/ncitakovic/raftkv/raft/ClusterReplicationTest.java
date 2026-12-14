@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.stream.LongStream;
@@ -312,6 +313,61 @@ class ClusterReplicationTest {
             }
         }
         return true;
+    }
+
+    // ---- reads (ReadIndex) ----
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void readOnTheNextLeaderSeesWritesAcknowledgedByThePreviousOne(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        cluster.write(IDS, put("x", "1"), LIMIT_MS);
+        cluster.write(IDS, put("x", "2"), LIMIT_MS);
+        String oldLeader = cluster.awaitStableLeader(LIMIT_MS);
+
+        cluster.crash(oldLeader);
+        List<String> survivors = others(oldLeader);
+        String newLeader = cluster.awaitStableLeader(survivors, LIMIT_MS);
+
+        // Right after the election the new leader may answer "not ready" until its NOOP commits; a
+        // client retries. Whatever answer it gives must hold x = 2.
+        CompletableFuture<Optional<byte[]>> read = cluster.read(newLeader, "x");
+        cluster.runUntil("read on " + newLeader + " done", read::isDone, LIMIT_MS);
+        while (read.isCompletedExceptionally()) {
+            Throwable cause = assertThrows(CompletionException.class, read::join).getCause();
+            assertInstanceOf(LeaderNotReadyException.class, cause);
+            cluster.run(1);
+            read = cluster.read(newLeader, "x");
+            CompletableFuture<Optional<byte[]>> retry = read;
+            cluster.runUntil("read on " + newLeader + " done", retry::isDone, LIMIT_MS);
+        }
+        assertArrayEquals(bytes("2"), read.join().orElseThrow());
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void deposedLeaderNeverAnswersAReadFromItsStaleState(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        cluster.write(IDS, put("x", "1"), LIMIT_MS);
+        String oldLeader = cluster.awaitStableLeader(LIMIT_MS);
+
+        cluster.isolate(oldLeader);
+        List<String> majority = others(oldLeader);
+        cluster.write(majority, put("x", "2"), LIMIT_MS); // a new leader on the other side has x = 2
+
+        // The cut-off node may still believe it leads; its state machine still holds x = 1.
+        CompletableFuture<Optional<byte[]>> staleRead = cluster.read(oldLeader, "x");
+        cluster.run(1_000);
+        assertFalse(staleRead.isDone() && !staleRead.isCompletedExceptionally(),
+                "a deposed leader answered a read without a majority");
+
+        cluster.run(20); // let messages sent before the heal land first
+        cluster.healAll();
+        cluster.runUntil("stale read failed", staleRead::isDone, LIMIT_MS);
+        Throwable cause = assertThrows(CompletionException.class, staleRead::join).getCause();
+        assertInstanceOf(NotLeaderException.class, cause);
     }
 
     private static Command put(String key, String value) {

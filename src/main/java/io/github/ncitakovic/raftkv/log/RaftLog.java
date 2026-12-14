@@ -27,7 +27,7 @@ import org.slf4j.LoggerFactory;
  * payload:     index (long) | term (long) | type (byte) | keyLen (int) | key | valueLen (int) | value
  * </pre>
  *
- * <p><b>Recovery</b> works as in {@link WriteAheadLog}: records are replayed until the first one that
+ * <p><b>Recovery:</b> records are replayed until the first one that
  * is incomplete or fails its checksum, and the file is cut there. That is the torn tail of a crash
  * during an append, which was never fsync'd and so never acknowledged. Records that pass their
  * checksum but break the log's shape (an index gap, a term going backwards), a wrong magic number or
