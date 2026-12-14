@@ -392,12 +392,55 @@ The first version of the divergent-suffix scenario had the new leader write exac
 
 **Simulated network.** Whether a message is delivered is decided when it arrives, so a request sent across a cut link is still delivered if the link is healed within its 1–10 ms delay. Scenarios that need a cut-off node's messages to be lost wait 20 ms before healing.
 
-## 5. Milestone 4: testing under failure (planned)
+## 5. Milestone 4: testing under failure (in progress)
 
-- **In-process cluster**: 3–5 nodes in one JVM, connected through a fake network layer that can drop, delay or reorder messages and partition nodes into groups.
-- **Scenarios**: kill the leader during writes; partition the leader into a minority; restart nodes with their logs; repeat many times with random seeds.
-- **Checks**: at most one leader per term; every acknowledged write is readable afterwards; all nodes' applied logs are prefixes of each other.
-- **Container level**: Docker Compose cluster with `docker kill` and `docker network disconnect` for end-to-end checks.
+Goal: show that an acknowledged write is never lost and that **every history of client operations is linearizable**, both in the simulation under a hostile network and on a real cluster under real faults (killed, paused and cut-off containers).
+
+### 5.1 Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| Network model in the simulation | Keep the request/response (RPC) model of `RaftTransport` and add: **long delays** (a small share of messages, requests and responses alike, take 200–2000 ms, longer than the election timeout), **reordering** (every message gets its own delay), and **duplication** (a request is delivered and handled again later; whichever response arrives first goes to the caller). The 100 ms deadline of `GrpcRaftTransport` is **not** modelled. | Raft must be safe on a fully asynchronous network, so the simulation is deliberately harsher than production. Rewriting the transport as one-way messages would change production code for little gain: gRPC is request/response. |
+| The step-6 ReadIndex mutation | "Count answers to requests sent before the read" (§4.10) **must fail in the simulation**, not only in its unit test. Two scenarios target it: (a) a cut-off leader receives a response from its own term only after a new leader has committed a write; (b) 5 nodes partitioned `{L, F2}` vs `{F3, F4, F5}`: L keeps getting fresh answers from F2, and under the mutation its old answers from F3–F5 would complete a majority. | In milestone 3 only the unit test caught it, because a cut-off leader in the simulation received no answers at all. If it still does not fail, work stops and the user decides. |
+| Linearizability checking | Our own checker in test code: a Wing–Gong / Knossos-style search with memoization, for a **register per key** (keys are independent, so histories stay small). An operation that ended "outcome unknown" or timed out stays **open**: it may take effect at any point after its call, or never. **Every write attempt writes a unique value**, so checking stays sound without deduplication (§4.9). One checker serves both the simulation and the Docker tests. | Knossos (Clojure) or Porcupine (Go) would add another language and toolchain to the build for little gain. |
+| Container-level faults | **Testcontainers** in a separate Maven profile, `./mvnw verify -Pchaos`, and a separate CI job. Faults: `docker kill` + restart, `docker pause`/`unpause` (a frozen leader, like a long GC pause), `docker network disconnect`/`connect` (a partition). Plain `./mvnw verify` stays fast and needs no Docker. | Scripts around Compose are harder to run in CI and to feed into the checker. Out of scope, written down in §5.5: clock jumps (the nodes use a monotonic clock), disk faults, `tc`/`iptables` (they need `NET_ADMIN`). |
+
+### 5.2 Hostile network in the simulation
+
+- **Delays.** Most messages keep the 1–10 ms delay; a seeded share is delayed 200–2000 ms. Since every message draws its own delay, long delays also reorder messages across rounds and terms, not just within one round.
+- **Duplicates.** A duplicated request is handled by the receiver a second time, later, exactly as if it had been sent twice. This exercises the idempotence of `AppendEntriesHandler` (§4.3) and the vote rules on repeated `RequestVote`s.
+- **Responses arrive late, not never.** A response is lost only if the link is cut, or the sender restarted, as today. A late response from an earlier round or term must be ignored by the rules already in `RaftNode` (round counters, `requestTerm`, `matchIndex` only going up).
+- **Profiles.** The existing election and replication scenarios run under both the current network and the hostile one. All invariants (§3.5, §4.10) are still checked after every task.
+- **Mutations again.** Every mutation from milestones 2 and 3 is run again under the hostile network and must still be caught; the ReadIndex mutation above must now be caught by the simulation too.
+
+### 5.3 Client histories and the checker
+
+- **History.** For every client operation: the call time, the completion time, and the outcome (`ok` with the value read or written, `fail` when nothing can have happened, e.g. `FAILED_PRECONDITION`, `INVALID_ARGUMENT`, or `open` for "outcome unknown" and timeouts).
+- **Checker.** Per key, it searches for an order of the operations that respects real time (an operation that completed before another was called comes first) and the register semantics (a read returns the last write before it). Open operations may be placed anywhere after their call or left out.
+- **In the simulation.** Several concurrent clients follow the leader hint, retry, and time out, while random faults happen: crashes and restarts, partitions, long delays. The history of each run goes to the checker, on top of the per-step invariants.
+- **In Docker.** A test client over real gRPC does the same against the containers, recording times with a monotonic clock.
+
+### 5.4 Steps
+
+Each step is a branch `milestone-4/<step-name>` and a pull request.
+
+| # | Branch | What | Main tests and checks |
+|---|---|---|---|
+| 1 | `sim-network` | Long delays, reordering, duplication in `SimulatedCluster`; the hostile profile for the existing scenarios; the 5-node and late-response scenarios (§5.1) | all invariants after every step; **every earlier mutation again; the ReadIndex mutation must fail in the simulation**; every bug found is fixed separately |
+| 2 | `linearizability-checker` | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
+| 3 | `sim-histories` | Concurrent clients with retries and timeouts in the simulation, random faults; each run's history goes to the checker | e.g. 200 seeds in CI, more by hand (`-Dsim.seeds=…`); mutations: reads without confirmation and dropping the current-term rule must yield non-linearizable histories |
+| 4 | `chaos-client` | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
+| 5 | `docker-chaos` | Testcontainers, 3 nodes, a nemesis (kill, pause or disconnect the leader or a random minority), concurrent clients | every round: the history is linearizable, every acknowledged write is readable at the end, logs agree; **measured:** time from losing the leader to the first successful write, and the window without service |
+| 6 | `failure-run` | CI job for the chaos profile, README, DESIGN, `docs/milestone-4-explained.sr.md` | the chaos suite N times in a row without a failure |
+
+**Stop and ask** (on top of the milestone-3 rules): the ReadIndex mutation does not fail in the simulation; the hostile network finds a violated invariant in existing code (the cause and a proposed fix come first, before the rules in `RaftNode` or the handlers change; obvious small slips excepted); the checker calls a history from the real cluster non-linearizable; a Docker chaos test is flaky; anything changes what clients see.
+
+### 5.5 Known limits and risks
+
+- **CI time.** The replication simulation already takes about 1.5 min; the hostile profile and histories add more. CI runs a fixed number of seeds; longer runs are by hand.
+- **Duplication may expose a handler that is not idempotent.** That is what it is for; see the stop rule.
+- **The leader hint is only a node ID**, so the test clients need a map from ID to address. `RAFTKV_ADVERTISED_ADDRESS` stays future work (§4.9).
+- **Not covered:** clock jumps, disk faults (torn writes on a real file system, full disk, fsync lying), packet-level faults that need `NET_ADMIN`, more than 5 nodes.
 
 ## 6. Milestone 5: Kubernetes (planned)
 
