@@ -218,25 +218,79 @@ Before PreVote and these fixes, a leader restarted after 13 s took leadership ba
 
 ## 4. Milestone 3: log replication (next)
 
-### 4.1 Log entries gain a term
+Goal: a write acknowledged to a client is stored on a majority and is never lost; every node applies the same commands in the same order; reads return the latest acknowledged data.
 
-Every entry will carry the term in which the leader created it. The on-disk format gets a version byte so milestone-1 logs can still be read.
+### 4.1 Decisions
 
-### 4.2 `AppendEntries`
+| Question | Decision | Why |
+|---|---|---|
+| Existing data | The Raft log is a **new file, `raft-log`**. The milestone-1 log (`raftkv.log`) is ignored with a warning at startup, and never deleted. | Old entries have no term, and in a milestone-2 cluster every node wrote its own, different data, so they cannot be turned into one Raft log. Keeping the file lets a user recover it by hand. |
+| Single node (no `RAFTKV_PEERS`) | Runs as a **one-member Raft cluster**. `DurableKvStore` is removed. | One write path instead of two. A single node already elects itself on its own vote (§3.4), and with a majority of one an entry commits as soon as it is fsync'd. |
+| Leader hint for clients | A follower answers writes and reads with `FAILED_PRECONDITION` and gRPC metadata **`raftkv-leader-id`** (for example `b`), when it knows the leader. | Nodes know each other only by node-to-node address; the client-facing address differs (in Docker, the host ports). An advertised client address is future work (§4.9). |
+| Reads | **ReadIndex** in this milestone (§4.6). | Reading the local map of a node that believes it is leader can return stale data from a deposed leader. |
 
-The leader sends `(term, leaderId, prevLogIndex, prevLogTerm, entries[], leaderCommit)`. A follower rejects the call if it has no entry at `prevLogIndex` with term `prevLogTerm`. The leader then steps back through its log for that follower until they match, and the follower **deletes its conflicting suffix** and appends the leader's entries. This is why the log needs a truncate-from-index operation.
+### 4.2 Log entries gain a term
 
-### 4.3 Commit
+`LogEntry(index, term, command)`. A new class `RaftLog` replaces the use of `WriteAheadLog`: CRC32-checked, fsync'd records, as in milestone 1, plus a **format version byte** in a file header, `termAt(index)`, `lastIndex`/`lastTerm` and **`truncateFrom(index)`**, which a follower needs to delete a conflicting suffix. A new command type, `NOOP`, has no effect on the state machine (§4.4). The whole log is kept in memory until snapshots (milestone 6). `lastLogTerm` in `RequestVote` becomes the real term of the last entry.
 
-An entry is **committed** once it is stored on a majority. The leader only counts replicas for entries **from its own current term** (Raft paper §5.4.2); older entries become committed indirectly. Only committed entries are applied to the state machine, and only then is the client answered.
+### 4.3 `AppendEntries` (follower side)
 
-### 4.4 Reads
+The leader sends `(term, leaderId, prevLogIndex, prevLogTerm, entries[], leaderCommit)`. The rules live in a pure class, `AppendEntriesHandler`, tested one rule at a time like `VoteHandler`:
 
-Serving reads from any node's map can return stale data (for example, from a deposed leader that doesn't know it's been replaced yet). Planned approach: send reads to the leader and use the **ReadIndex** protocol, where the leader confirms it is still leader by getting heartbeat acknowledgements from a majority before answering. Lease-based reads are faster but rely on bounded clock drift, so they're left as a possible later optimization.
+1. Reject if the follower has no entry at `prevLogIndex` with term `prevLogTerm`. The reply carries a `conflict_index` hint, so the leader can skip back more than one entry per round trip.
+2. For each incoming entry: if an entry at the same index has a different term, **delete it and everything after it**, then append. An entry that is already there with the same term is kept. A delayed or repeated request must never delete entries; deletion happens only on a real conflict.
+3. The new entries are **fsync'd before the reply**, like the term and the vote.
+4. `commitIndex = min(leaderCommit, index of the last new entry)`.
 
-### 4.5 Clients
+### 4.4 Replication and commit (leader side)
 
-Followers reply to writes with `FAILED_PRECONDITION` plus a leader hint, and the client retries against the leader. Retrying a write after a timeout can apply it twice; the fix (client IDs with sequence numbers, deduplicated in the state machine) is noted as future work.
+- The leader keeps `nextIndex` and `matchIndex` per follower. On a rejection it moves `nextIndex` back (using `conflict_index`) and retries.
+- On becoming leader it appends a **`NOOP` entry of its own term**. Entries from earlier terms are committed only through it (next point), and ReadIndex needs it (§4.6).
+- An entry is **committed** once it is stored on a majority **and it is from the leader's current term** (Raft paper §5.4.2, Figure 8). Older entries become committed indirectly, as the prefix of a current-term entry.
+- Committed entries are applied to the state machine **on the Raft thread**, in order, exactly once.
+- `RaftNode.propose(Command)` returns a future that completes when the entry is applied.
+
+### 4.5 When a leader steps down with writes in flight
+
+The futures of pending writes fail when the leader steps down, but **that does not mean the write failed**: the entry may already be on a majority, and the next leader will then commit it. The client gets `UNAVAILABLE` with the message **"outcome unknown"**, never an error that says the write did not happen. A simulation test covers this: the leader steps down after replicating an entry to a majority but before answering the client, and the entry must exist on the new leader.
+
+### 4.6 Reads (ReadIndex)
+
+1. A leader serves reads only after it has **committed at least one entry from its own term** (its `NOOP`; Raft paper §8). Before that it does not know the full commit index, so `Get` returns `UNAVAILABLE`.
+2. It records `readIndex = commitIndex`.
+3. It confirms it is still leader: a round of heartbeats acknowledged by a majority.
+4. It waits until `lastApplied ≥ readIndex`, then reads the local map.
+
+Lease-based reads are faster but depend on bounded clock drift; they stay a possible later optimization.
+
+### 4.7 Clients
+
+- `Put` and `Delete` go through `propose` and are answered after the entry is applied.
+- A follower answers with `FAILED_PRECONDITION` and `raftkv-leader-id` (§4.1).
+- A write that does not commit within the client timeout gets `UNAVAILABLE` ("outcome unknown").
+- Retrying a write after a timeout can apply it twice. The fix (client IDs with sequence numbers, deduplicated in the state machine) is future work (§4.9).
+
+### 4.8 Steps
+
+Each step is a branch `milestone-3/<step-name>` and a pull request.
+
+| # | Branch | What | Main tests |
+|---|---|---|---|
+| 1 | `raft-log` | `LogEntry` with term, `RaftLog` (version byte, `truncateFrom`, `termAt`), `NOOP` | restart after truncate; torn record after truncate; crash between truncate and append |
+| 2 | `append-entries-proto` | `prev_log_index`, `prev_log_term`, `entries`, `leader_commit`; reply with `conflict_index` | proto round trip |
+| 3 | `follower-append` | `AppendEntriesHandler` (§4.3) | one test per rule; a stale or repeated request deletes nothing |
+| 4 | `leader-replication` | `nextIndex`/`matchIndex`, `NOOP`, `propose`, commit rule, apply, failing futures on step-down | a lagging follower catches up; commit only on a majority; only current-term entries are counted |
+| 5 | `replication-sim` | Client writes in `SimulatedCluster`; after every step check **Log Matching**, **State Machine Safety**, **Leader Completeness** and "an acknowledged write never disappears" | old leader with a divergent suffix rejoins; minority leader cannot commit; Figure 8; step-down after majority replication (§4.5); 50 seeds each; mutation checks |
+| 6 | `client-path` | `KeyValueService` through Raft, one-member cluster, leader hint, ReadIndex | a new leader does not serve reads before its `NOOP` commits; write on the leader, read on the next leader |
+| 7 | `cluster-run` | Docker check, README, `docs/milestone-3-explained.sr.md` | manual: write, stop the leader, read from the new one; load check (§4.9) |
+
+### 4.9 Known limits and future work
+
+- **fsync on the Raft thread.** One fsync per write runs on the thread that also sends heartbeats, so under load a heartbeat can be late and start a needless election. Step 7 measures it: 1000 `Put`s in a row on the Docker cluster, then a check that the logs show no new `became CANDIDATE`. The result goes into `milestone-3-explained.sr.md`; if elections do happen, it becomes a known limit for milestone 6 (group commit, fsync off the Raft thread).
+- **Duplicate writes on retry**: client IDs and sequence numbers.
+- **Advertised client address**: `RAFTKV_ADVERTISED_ADDRESS`, so the leader hint can carry an address a client can dial, not only a node ID.
+- **Whole log in memory**: snapshots and compaction in milestone 6.
+- **Membership changes**: out of scope (§1).
 
 ## 5. Milestone 4: testing under failure (planned)
 
