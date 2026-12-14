@@ -11,7 +11,7 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 ## What works today
 
 - **Leader election (Raft)**: nodes exchange `RequestVote`/`AppendEntries` over gRPC ([`raft.proto`](src/main/proto/raft.proto)), elect one leader per term with randomized timeouts, and replace a failed leader in about 0.25 s. The term and vote are fsync'd before any reply. PreVote keeps a restarted or reconnected node from disrupting a healthy leader.
-- **Simulation tests**: 3-node clusters in one JVM on a fake clock, with crashes, restarts and partitions, checking "at most one leader per term" after every step, 50 seeds per scenario.
+- **Simulation tests**: 3-node clusters in one JVM on a fake clock, with crashes, restarts, partitions and client writes, 50 seeds per scenario. After every step they check the Raft safety properties: one leader per term, Log Matching, committed entries never change, State Machine Safety, Leader Completeness, and that acknowledged writes are committed. Includes the Raft paper's Figure 8 case.
 - **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services.
 - **Write-ahead log**: every write is appended to a checksummed log and `fsync`'d *before* it is acknowledged.
 - **Crash recovery**: on startup, the log is replayed to rebuild state. A torn or corrupted record at the tail (from a crash mid-write) is detected by CRC32 and truncated.
@@ -129,7 +129,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 |---|-----------|--------|
 | 1 | Single-node store: gRPC API, write-ahead log, crash recovery, Docker, CI | ✅ Done |
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
-| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader | 🔨 In progress (step 4 of 7 done) |
+| 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader | 🔨 In progress (step 5 of 7 done) |
 | 4 | Fault-injection test suite: kill nodes, partition the network, check no acknowledged write is lost | ⏳ Planned |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes | ⏳ Planned |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |

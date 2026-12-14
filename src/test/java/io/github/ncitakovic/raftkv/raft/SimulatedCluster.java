@@ -4,6 +4,8 @@ import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
+import io.github.ncitakovic.raftkv.log.Command;
+import io.github.ncitakovic.raftkv.log.LogEntry;
 import io.github.ncitakovic.raftkv.log.RaftLog;
 import io.github.ncitakovic.raftkv.store.KvStateMachine;
 import java.io.IOException;
@@ -23,6 +25,7 @@ import java.util.SplittableRandom;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.random.RandomGenerator;
 import java.util.stream.Collectors;
@@ -43,13 +46,23 @@ import java.util.stream.Collectors;
  * after a crash creates a new {@link RaftNode} and {@link PersistentState} over the <i>same</i> data
  * directory, so the node remembers exactly what it had fsync'd: its term and vote.
  *
- * <p><b>Invariants checked after every task</b> (every timer, RPC and response):
+ * <p><b>Clients.</b> {@link #propose} sends a command to one node, as a client would. Every write that
+ * completes successfully is recorded as <i>acknowledged</i>.
+ *
+ * <p><b>Invariants checked after every task</b> (every timer, RPC and response; Raft paper, Figure 3):
  *
  * <ul>
- *   <li><b>Election Safety</b> (Raft paper, Figure 3): at most one leader per term, over the whole
- *       history, not only at one instant. Two nodes that are leader of the same term at different
- *       times are caught too.
+ *   <li><b>Election Safety</b>: at most one leader per term, over the whole history, not only at one
+ *       instant. Two nodes that are leader of the same term at different times are caught too.
  *   <li><b>Terms never decrease</b> for a node, including across restarts.
+ *   <li><b>Log Matching</b>: if two running nodes hold an entry with the same index and term, their
+ *       logs are identical up to that index.
+ *   <li><b>Committed entries never change</b>: every entry at or below any node's commit index is
+ *       recorded, and no node may ever report a different entry as committed at that index.
+ *   <li><b>State Machine Safety</b>: every entry a node applies is the committed entry at its index.
+ *   <li><b>Leader Completeness</b>: every leader's log holds every committed entry.
+ *   <li><b>Acknowledged writes are committed</b>: a write a client was told succeeded is the
+ *       committed entry at its index, so by the rules above it can never disappear.
  * </ul>
  */
 final class SimulatedCluster implements AutoCloseable {
@@ -72,6 +85,14 @@ final class SimulatedCluster implements AutoCloseable {
 
     private final TreeMap<Long, Set<String>> leadersByTerm = new TreeMap<>();
     private final Map<String, Long> highestTermSeen = new HashMap<>();
+    // Every entry known to be committed, by index; and what each node has checked of it so far.
+    private final TreeMap<Long, LogEntry> committed = new TreeMap<>();
+    // The term in which each committed entry was first seen committed (the committing leader's term).
+    private final Map<Long, Long> committedInTerm = new HashMap<>();
+    private final Map<String, Long> checkedCommitIndex = new HashMap<>();
+    private final List<Map.Entry<String, LogEntry>> recentlyApplied = new ArrayList<>();
+    private final TreeMap<Long, Command> acknowledged = new TreeMap<>();
+    private final List<Map.Entry<Long, Command>> newlyAcknowledged = new ArrayList<>();
 
     private record Member(RaftNode node, PersistentState state, RaftLog raftLog, KvStateMachine stateMachine) {}
 
@@ -126,8 +147,13 @@ final class SimulatedCluster implements AutoCloseable {
         List<String> peers = ids.stream().filter(p -> !p.equals(id)).toList();
         // The state machine starts empty on every start and is rebuilt from the log, as in production.
         KvStateMachine stateMachine = new KvStateMachine();
-        RaftNode node = new RaftNode(id, peers, state, raftLog, stateMachine, new NodeTransport(id), scheduler,
+        StateMachine recording = entry -> {
+            recentlyApplied.add(Map.entry(id, entry));
+            return stateMachine.apply(entry);
+        };
+        RaftNode node = new RaftNode(id, peers, state, raftLog, recording, new NodeTransport(id), scheduler,
                 random, config);
+        checkedCommitIndex.put(id, 0L); // the commit index starts at 0 again after a restart
         incarnations.merge(id, 1, Integer::sum);
         running.put(id, new Member(node, state, raftLog, stateMachine));
         node.start();
@@ -286,14 +312,164 @@ final class SimulatedCluster implements AutoCloseable {
 
     String describe() {
         return "t=" + now() + "ms " + running.entrySet().stream()
-                .map(e -> e.getKey() + "=" + e.getValue().node().status())
+                .map(e -> e.getKey() + "=" + e.getValue().node().status()
+                        + "/log " + e.getValue().raftLog().lastIndex() + "@" + e.getValue().raftLog().lastTerm()
+                        + "/commit " + e.getValue().node().commitIndex())
                 .collect(Collectors.joining(", ", "{", "}"))
                 + " leadersByTerm=" + leadersByTerm;
+    }
+
+    /** Steps the clock 1 ms at a time until {@code condition} holds; fails after {@code maxMs}. */
+    void runUntil(String what, BooleanSupplier condition, long maxMs) {
+        long deadline = now() + maxMs;
+        while (!condition.getAsBoolean()) {
+            if (now() >= deadline) {
+                throw new AssertionError("Not reached after " + maxMs + " ms: " + what + "; " + describe());
+            }
+            run(1);
+        }
+    }
+
+    // ---- clients ----
+
+    /**
+     * Sends {@code command} to {@code id}, as a client would. If the future completes successfully, the
+     * write is recorded as acknowledged and checked to be committed.
+     */
+    CompletableFuture<Applied> propose(String id, Command command) {
+        CompletableFuture<Applied> result = node(id).propose(command);
+        // Checked after the task that completes it, once that task's commits are recorded.
+        result.thenAccept(applied -> newlyAcknowledged.add(Map.entry(applied.index(), command)));
+        return result;
+    }
+
+    /**
+     * Proposes {@code command} to the current leader of {@code group} and runs until it is applied.
+     *
+     * @return its index
+     */
+    long write(Collection<String> group, Command command, long maxMs) {
+        String leader = awaitStableLeader(group, maxMs);
+        CompletableFuture<Applied> result = propose(leader, command);
+        runUntil("write " + command + " via " + leader + " applied", result::isDone, maxMs);
+        return result.join().index();
+    }
+
+    /** Writes acknowledged to a client so far, by index. */
+    Map<Long, Command> acknowledged() {
+        return acknowledged;
+    }
+
+    /** Entries known to be committed so far, by index. */
+    Map<Long, LogEntry> committed() {
+        return committed;
+    }
+
+    RaftLog log(String id) {
+        return running.get(id).raftLog();
+    }
+
+    KvStateMachine stateMachine(String id) {
+        return running.get(id).stateMachine();
     }
 
     // ---- invariants ----
 
     private void checkInvariants() {
+        checkElectionSafetyAndTerms();
+        checkLogMatching(); // first: the checks below rely on logs that match
+        checkCommittedEntries();
+        checkLeaderCompleteness();
+    }
+
+    /**
+     * Records each node's newly committed entries and checks that none contradicts what was already
+     * known to be committed; then that every entry applied since the last check is the committed one.
+     */
+    private void checkCommittedEntries() {
+        for (var e : running.entrySet()) {
+            String id = e.getKey();
+            RaftLog log = e.getValue().raftLog();
+            long commitIndex = e.getValue().node().commitIndex();
+            for (long i = checkedCommitIndex.get(id) + 1; i <= commitIndex; i++) {
+                LogEntry entry = log.entry(i);
+                LogEntry known = committed.putIfAbsent(i, entry);
+                if (known == null) {
+                    committedInTerm.put(i, e.getValue().node().status().term());
+                }
+                if (known != null && !known.equals(entry)) {
+                    throw new AssertionError("Committed entry " + i + " changed: " + known + " was committed, now " + id
+                            + " has " + entry + " committed: " + describe());
+                }
+            }
+            checkedCommitIndex.put(id, Math.max(checkedCommitIndex.get(id), commitIndex));
+        }
+        for (Map.Entry<String, LogEntry> applied : recentlyApplied) {
+            LogEntry entry = applied.getValue();
+            if (!entry.equals(committed.get(entry.index()))) {
+                throw new AssertionError(applied.getKey() + " applied " + entry + " but the committed entry is "
+                        + committed.get(entry.index()) + ": " + describe());
+            }
+        }
+        recentlyApplied.clear();
+        for (Map.Entry<Long, Command> ack : newlyAcknowledged) {
+            LogEntry entry = committed.get(ack.getKey());
+            if (entry == null || !entry.command().equals(ack.getValue())) {
+                throw new AssertionError("Write acknowledged at index " + ack.getKey() + " is not the committed entry"
+                        + " there (" + entry + "): " + describe());
+            }
+            acknowledged.put(ack.getKey(), ack.getValue());
+        }
+        newlyAcknowledged.clear();
+    }
+
+    /** Two running nodes whose logs share an (index, term) are identical up to that index. */
+    private void checkLogMatching() {
+        List<Member> members = List.copyOf(running.values());
+        for (int a = 0; a < members.size(); a++) {
+            for (int b = a + 1; b < members.size(); b++) {
+                RaftLog x = members.get(a).raftLog();
+                RaftLog y = members.get(b).raftLog();
+                long i = Math.min(x.lastIndex(), y.lastIndex());
+                while (i > 0 && x.termAt(i) != y.termAt(i)) {
+                    i--;
+                }
+                // i: the highest index where both logs hold an entry of the same term.
+                for (long j = 1; j <= i; j++) {
+                    if (!x.entry(j).equals(y.entry(j))) {
+                        throw new AssertionError("Log Matching broken: " + members.get(a).node().status() + " and "
+                                + members.get(b).node().status() + " agree on the term at index " + i
+                                + " but differ at " + j + " (" + x.entry(j) + " vs " + y.entry(j) + "): " + describe());
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * A leader holds every entry committed in its term or an earlier one (Raft paper section 5.4). A deposed
+     * leader of an older term that has not heard of a newer one yet may lack later entries: that is
+     * allowed, because it cannot commit anything any more.
+     */
+    private void checkLeaderCompleteness() {
+        for (var e : running.entrySet()) {
+            RaftStatus s = e.getValue().node().status();
+            if (s.role() != Role.LEADER) {
+                continue;
+            }
+            RaftLog log = e.getValue().raftLog();
+            for (LogEntry entry : committed.values()) {
+                if (committedInTerm.get(entry.index()) > s.term()) {
+                    continue;
+                }
+                if (entry.index() > log.lastIndex() || !log.entry(entry.index()).equals(entry)) {
+                    throw new AssertionError("Leader " + e.getKey() + " lacks committed entry " + entry + ": " + describe());
+                }
+            }
+        }
+    }
+
+    private void checkElectionSafetyAndTerms() {
         for (var e : running.entrySet()) {
             String id = e.getKey();
             RaftStatus s = e.getValue().node().status();

@@ -323,6 +323,42 @@ Each step is a branch `milestone-3/<step-name>` and a pull request.
 - **Whole log in memory**: snapshots and compaction in milestone 6.
 - **Membership changes**: out of scope (§1).
 
+### 4.10 Replication simulation tests (done)
+
+`SimulatedCluster` (§3.5) now also takes client writes (`propose`, `write`) and records every write acknowledged to a client. After **every task** it checks, in this order:
+
+1. **Election Safety** and terms that never go down (as in milestone 2).
+2. **Log Matching**: two running nodes whose logs share an (index, term) are identical up to that index.
+3. **Committed entries never change**: every entry at or below any node's commit index is recorded, and no node may later report a different entry as committed there.
+4. **State Machine Safety**: every applied entry is the committed entry at its index.
+5. **Acknowledged writes are committed**: every write a client was told succeeded is the committed entry at its index.
+6. **Leader Completeness**: a leader holds every entry committed in its term or an earlier one. A deposed leader of an older term that has not heard of the newer one yet is exempt; it cannot commit anything.
+
+`ClusterReplicationTest` runs 7 scenarios × 50 seeds:
+
+| Scenario | What it shows |
+|---|---|
+| 20 writes | every node applies the same entries in the same order |
+| leader steps down after a majority has a write (§4.5) | the client gets "outcome unknown"; the next leader, which must be a node holding the entry, commits it, and every node applies it |
+| cut-off leader with a divergent suffix rejoins | its uncommitted entries are deleted and replaced; their clients got "outcome unknown"; logs converge |
+| leader in a minority | it stays leader of its old term but commits nothing |
+| follower crashes, misses 10 writes, restarts | it catches up and rebuilds its state machine from the log |
+| leader crashes with uncommitted writes, restarts | only those writes are lost |
+| **Figure 8** on 3 nodes | a returning old leader copies its old-term entries to a majority, but does not commit them; a node with a newer last term then wins and overwrites them, safely |
+
+**How the Figure 8 run is forced.** The returning leader's first batch must hold only old-term entries, so it needs more than 64 of them (`MAX_ENTRIES_PER_REQUEST`); its own NOOP comes later. Once the follower stores that batch, the leader's next requests are blocked but the follower's acknowledgement gets through.
+
+**Mutation checks** (not committed):
+
+| Mutation | Result |
+|---|---|
+| count replicas of old-term entries (drop the current-term rule) | Figure 8 fails **50/50**: "Leader … lacks committed entry", caught by Leader Completeness |
+| follower keeps a conflicting entry instead of deleting the suffix | **150/350** fail; the divergent-suffix scenario fails **50/50** with "Log Matching broken" |
+
+The first version of the divergent-suffix scenario had the new leader write exactly as many entries as the old leader's divergent suffix. The no-truncate mutation then broke "committed entries never change" but not Log Matching, because the follower appended nothing after its stale entries. One more write on the new side covers the textbook case (Raft paper, Figure 7): the leader's log is longer than the stale suffix.
+
+**Simulated network.** Whether a message is delivered is decided when it arrives, so a request sent across a cut link is still delivered if the link is healed within its 1–10 ms delay. Scenarios that need a cut-off node's messages to be lost wait 20 ms before healing.
+
 ## 5. Milestone 4: testing under failure (planned)
 
 - **In-process cluster**: 3–5 nodes in one JVM, connected through a fake network layer that can drop, delay or reorder messages and partition nodes into groups.

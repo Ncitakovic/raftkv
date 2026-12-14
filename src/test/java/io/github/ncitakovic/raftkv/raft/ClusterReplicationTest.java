@@ -1,0 +1,324 @@
+package io.github.ncitakovic.raftkv.raft;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.github.ncitakovic.raftkv.log.Command;
+import io.github.ncitakovic.raftkv.log.LogEntry;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.stream.LongStream;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+/**
+ * Log replication in a 3-node cluster in one JVM ({@link SimulatedCluster}), 50 seeds per scenario.
+ * After every single step of every run the cluster checks Election Safety, Log Matching, that
+ * committed entries never change, State Machine Safety, Leader Completeness, and that every write
+ * acknowledged to a client is the committed entry at its index. The assertions here check what each
+ * scenario is about on top of that.
+ */
+class ClusterReplicationTest {
+
+    private static final List<String> IDS = List.of("a", "b", "c");
+    private static final long LIMIT_MS = 5_000;
+
+    @TempDir
+    Path dir;
+
+    private final List<SimulatedCluster> clusters = new ArrayList<>();
+
+    @AfterEach
+    void closeClusters() {
+        clusters.forEach(SimulatedCluster::close);
+    }
+
+    static LongStream seeds() {
+        return LongStream.rangeClosed(1, 50);
+    }
+
+    private SimulatedCluster cluster(long seed) {
+        SimulatedCluster cluster = new SimulatedCluster(dir, IDS, seed);
+        clusters.add(cluster);
+        return cluster;
+    }
+
+    private static List<String> others(String id) {
+        return IDS.stream().filter(other -> !other.equals(id)).toList();
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void acknowledgedWritesReachEveryNodeInTheSameOrder(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+
+        for (int i = 1; i <= 20; i++) {
+            cluster.write(IDS, put("k" + (i % 5), "v" + i), LIMIT_MS);
+        }
+        cluster.run(500); // heartbeats carry the final commit index to the followers
+
+        String leader = cluster.awaitStableLeader(LIMIT_MS);
+        long commitIndex = cluster.node(leader).commitIndex();
+        assertEquals(20, cluster.acknowledged().size());
+        for (String id : IDS) {
+            assertEquals(commitIndex, cluster.node(id).lastApplied(), id);
+            for (int k = 0; k < 5; k++) {
+                // The last write to k (k = i % 5) was v(15 + k), or v20 for k = 0.
+                String expected = "v" + (k == 0 ? 20 : 15 + k);
+                assertArrayEquals(bytes(expected), cluster.stateMachine(id).get("k" + k).orElseThrow(), id);
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void leaderThatStepsDownAfterAMajorityHasTheWriteLeavesItToTheNextLeader(long seed) {
+        // DESIGN §4.5: the client must hear "outcome unknown", and the write must survive.
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        cluster.write(IDS, put("warm", "up"), LIMIT_MS);
+        String old = cluster.awaitStableLeader(LIMIT_MS);
+
+        CompletableFuture<Applied> write = cluster.propose(old, put("x", "1"));
+        cluster.runPending();
+        long index = cluster.log(old).lastIndex();
+        // As soon as one follower stores it, the entry is on a majority. Cut the old leader off before
+        // the acknowledgement gets back to it, so it can neither commit the entry nor answer the client.
+        cluster.runUntil("a follower stores the write",
+                () -> others(old).stream().anyMatch(id -> cluster.log(id).lastIndex() >= index), LIMIT_MS);
+        cluster.isolate(old);
+        assertFalse(write.isDone());
+
+        String next = cluster.awaitStableLeader(others(old), LIMIT_MS);
+        cluster.healAll();
+        cluster.runUntil("the old leader steps down", write::isDone, LIMIT_MS);
+
+        CompletionException failure = assertThrows(CompletionException.class, write::join);
+        assertInstanceOf(OutcomeUnknownException.class, failure.getCause());
+        // The next leader had the entry (only a node holding it could win) and committed it.
+        cluster.runUntil("the next leader commits it", () -> cluster.node(next).commitIndex() >= index, LIMIT_MS);
+        assertEquals(put("x", "1"), cluster.log(next).entry(index).command());
+        assertEquals(put("x", "1"), cluster.committed().get(index).command());
+        cluster.run(500);
+        for (String id : IDS) {
+            assertArrayEquals(bytes("1"), cluster.stateMachine(id).get("x").orElseThrow(), id);
+        }
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void cutOffLeaderWithADivergentSuffixIsRepairedWhenItRejoins(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        cluster.write(IDS, put("a", "1"), LIMIT_MS);
+        String old = cluster.awaitStableLeader(LIMIT_MS);
+
+        // The old leader is cut off and appends writes that nobody else will ever get.
+        cluster.isolate(old);
+        long before = cluster.log(old).lastIndex();
+        List<CompletableFuture<Applied>> lost = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            lost.add(cluster.propose(old, put("lost" + i, "x")));
+        }
+        cluster.runPending();
+        assertEquals(before + 3, cluster.log(old).lastIndex());
+
+        // Meanwhile the other two elect a new leader and commit writes at the same indexes, and one more:
+        // the new leader's log ends up longer than the old leader's divergent suffix (Raft paper, Figure 7).
+        cluster.awaitStableLeader(others(old), LIMIT_MS);
+        cluster.write(others(old), put("b", "2"), LIMIT_MS);
+        cluster.write(others(old), put("c", "3"), LIMIT_MS);
+        cluster.write(others(old), put("d", "4"), LIMIT_MS);
+
+        cluster.healAll();
+        cluster.runUntil("all logs and state machines agree", () -> allAgree(cluster), LIMIT_MS);
+
+        for (CompletableFuture<Applied> write : lost) {
+            assertInstanceOf(OutcomeUnknownException.class,
+                    assertThrows(CompletionException.class, write::join).getCause());
+        }
+        for (String id : IDS) {
+            for (int i = 0; i < 3; i++) {
+                assertTrue(cluster.stateMachine(id).get("lost" + i).isEmpty(), id);
+            }
+            assertArrayEquals(bytes("3"), cluster.stateMachine(id).get("c").orElseThrow(), id);
+        }
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void leaderInAMinorityCannotCommit(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        cluster.write(IDS, put("a", "1"), LIMIT_MS);
+        String old = cluster.awaitStableLeader(LIMIT_MS);
+        cluster.isolate(old);
+        long commitBefore = cluster.node(old).commitIndex();
+
+        CompletableFuture<Applied> write = cluster.propose(old, put("b", "2"));
+        cluster.run(2_000);
+
+        assertEquals(Role.LEADER, cluster.status(old).role(), "it does not know it was cut off");
+        assertEquals(commitBefore, cluster.node(old).commitIndex());
+        assertFalse(write.isDone());
+        assertTrue(cluster.stateMachine(old).get("b").isEmpty());
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void crashedFollowerCatchesUpAndRebuildsItsStateAfterARestart(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        String leader = cluster.awaitStableLeader(LIMIT_MS);
+        String follower = others(leader).getFirst();
+        cluster.crash(follower);
+
+        for (int i = 0; i < 10; i++) {
+            cluster.write(cluster.runningIds(), put("k" + i, "v" + i), LIMIT_MS);
+        }
+        cluster.start(follower);
+        cluster.runUntil("the restarted follower has applied everything",
+                () -> allAgree(cluster) && cluster.node(follower).lastApplied() >= 11, LIMIT_MS);
+
+        for (int i = 0; i < 10; i++) {
+            assertArrayEquals(bytes("v" + i), cluster.stateMachine(follower).get("k" + i).orElseThrow());
+        }
+    }
+
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void leaderThatCrashesWithUncommittedWritesLosesOnlyThose(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        cluster.write(IDS, put("a", "1"), LIMIT_MS);
+        String old = cluster.awaitStableLeader(LIMIT_MS);
+
+        cluster.isolate(old);
+        List<CompletableFuture<Applied>> lost = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            lost.add(cluster.propose(old, put("lost" + i, "x")));
+        }
+        cluster.runPending();
+        cluster.run(20); // requests in flight while it is cut off are lost: the writes exist only on old
+        cluster.crash(old);
+        cluster.healAll();
+        lost.forEach(w -> assertInstanceOf(OutcomeUnknownException.class,
+                assertThrows(CompletionException.class, w::join).getCause()));
+
+        cluster.write(others(old), put("b", "2"), LIMIT_MS);
+        cluster.start(old); // its log still ends with the three writes, on disk
+        cluster.runUntil("all logs and state machines agree", () -> allAgree(cluster), LIMIT_MS);
+
+        for (String id : IDS) {
+            assertArrayEquals(bytes("1"), cluster.stateMachine(id).get("a").orElseThrow(), id);
+            assertArrayEquals(bytes("2"), cluster.stateMachine(id).get("b").orElseThrow(), id);
+            assertTrue(cluster.stateMachine(id).get("lost0").isEmpty(), id);
+        }
+    }
+
+    /**
+     * Raft paper, Figure 8, on 3 nodes. A leader may count replicas only for entries of its own term.
+     * Here the old leader s1 comes back in a later term and copies its old-term entries to s2: they
+     * are then on a majority, but must not be committed. If s1 committed them by counting, s3 (whose
+     * last entry has a newer term) could still win the next election and overwrite them.
+     */
+    @ParameterizedTest(name = "seed {0}")
+    @MethodSource("seeds")
+    void entriesOfAnEarlierTermAreNotCommittedByCountingReplicas(long seed) {
+        SimulatedCluster cluster = cluster(seed);
+        cluster.startAll();
+        String s1 = cluster.awaitStableLeader(LIMIT_MS);
+        long t = cluster.status(s1).term();
+        cluster.runUntil("everyone has the first NOOP", () -> IDS.stream().allMatch(id -> cluster.log(id).lastIndex() == 1),
+                LIMIT_MS);
+
+        // 1. s1 appends 70 entries of term t that nobody else receives, then crashes.
+        cluster.isolate(s1);
+        for (int i = 0; i < 70; i++) {
+            cluster.propose(s1, put("old" + i, "x"));
+        }
+        cluster.runPending();
+        cluster.run(20); // while it is cut off: its requests in flight are lost, not delivered after the heal
+        cluster.crash(s1);
+        cluster.healAll();
+
+        // 2. One of the others wins the next term and crashes before its NOOP reaches anyone.
+        List<String> rest = others(s1);
+        cluster.runUntil("a leader among " + rest,
+                () -> rest.stream().anyMatch(id -> cluster.status(id).role() == Role.LEADER), LIMIT_MS);
+        String s3 = rest.stream().filter(id -> cluster.status(id).role() == Role.LEADER).findFirst().orElseThrow();
+        String s2 = rest.stream().filter(id -> !id.equals(s3)).findFirst().orElseThrow();
+        cluster.isolate(s3);
+        cluster.crash(s3);
+        cluster.run(20); // its NOOP, in flight, is lost
+        assertEquals(1, cluster.log(s2).lastIndex(), "s3's NOOP never reached s2");
+
+        // 3. s1 restarts and leads a later term with s2's vote (s3 is still down and cut off). Its
+        //    first batch to s2 holds only entries of term t; once s2 stores it, block s1's requests
+        //    to s2 but let s2's acknowledgement through, then crash s1.
+        cluster.start(s1);
+        cluster.runUntil("s2 stores s1's first batch",
+                () -> cluster.log(s2).lastIndex() >= 1 + RaftNode.MAX_ENTRIES_PER_REQUEST, LIMIT_MS);
+        assertEquals(t, cluster.log(s2).termAt(cluster.log(s2).lastIndex()), "the batch is all term t");
+        cluster.blockRequests(s1, s2);
+        cluster.run(30);
+        cluster.crash(s1);
+
+        // 4. s3 returns. Its last entry (its NOOP, term > t) beats s2's, so it wins and overwrites
+        //    s2's term-t entries; that is safe only because none of them was committed.
+        cluster.run(20); // s1's blocked requests in flight are lost before the links are healed
+        cluster.healAll();
+        cluster.start(s3);
+        cluster.runUntil("s3 leads and has repaired s2",
+                () -> cluster.status(s3).role() == Role.LEADER
+                        && cluster.log(s2).lastIndex() >= 2
+                        && cluster.log(s2).termAt(2) == cluster.log(s3).termAt(2),
+                LIMIT_MS);
+        assertEquals(Command.noop(), cluster.log(s2).entry(2).command());
+        // (Had s1 committed its term-t entries in step 3, the cluster invariants would already have failed in
+        // step 4: s3 leads without them.)
+        assertTrue(cluster.committed().values().stream().noneMatch(ClusterReplicationTest::isOld),
+                "an old-term entry was committed by counting replicas");
+    }
+
+    // ---- helpers ----
+
+    private static boolean isOld(LogEntry entry) {
+        return entry.command().key().startsWith("old");
+    }
+
+    /** Every running node has the same log and has applied all of it. */
+    private static boolean allAgree(SimulatedCluster cluster) {
+        List<String> running = cluster.runningIds();
+        String first = running.getFirst();
+        long last = cluster.log(first).lastIndex();
+        for (String id : running) {
+            if (cluster.log(id).lastIndex() != last || cluster.node(id).lastApplied() != last) {
+                return false;
+            }
+            if (!cluster.log(id).entriesFrom(1, Integer.MAX_VALUE).equals(cluster.log(first).entriesFrom(1, Integer.MAX_VALUE))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Command put(String key, String value) {
+        return Command.put(key, bytes(value));
+    }
+
+    private static byte[] bytes(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+}
