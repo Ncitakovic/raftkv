@@ -4,6 +4,8 @@ import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
+import io.github.ncitakovic.raftkv.log.RaftLog;
+import io.github.ncitakovic.raftkv.store.KvStateMachine;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
@@ -50,7 +52,7 @@ import java.util.stream.Collectors;
  *   <li><b>Terms never decrease</b> for a node, including across restarts.
  * </ul>
  */
-final class SimulatedCluster {
+final class SimulatedCluster implements AutoCloseable {
 
     static final int MIN_DELAY_MS = 1;
     static final int MAX_DELAY_MS = 10;
@@ -71,7 +73,7 @@ final class SimulatedCluster {
     private final TreeMap<Long, Set<String>> leadersByTerm = new TreeMap<>();
     private final Map<String, Long> highestTermSeen = new HashMap<>();
 
-    private record Member(RaftNode node, PersistentState state) {}
+    private record Member(RaftNode node, PersistentState state, RaftLog raftLog, KvStateMachine stateMachine) {}
 
     SimulatedCluster(Path baseDir, List<String> ids, long seed) {
         this(baseDir, ids, seed, null);
@@ -110,8 +112,10 @@ final class SimulatedCluster {
             throw new IllegalStateException(id + " is already running");
         }
         PersistentState state;
+        RaftLog raftLog;
         try {
             state = PersistentState.open(baseDir.resolve(id));
+            raftLog = RaftLog.open(baseDir.resolve(id).resolve("raft-log"));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -120,12 +124,12 @@ final class SimulatedCluster {
             random = new FirstValueThen(firstElectionTimeoutMs, random);
         }
         List<String> peers = ids.stream().filter(p -> !p.equals(id)).toList();
-        // Empty logs everywhere: milestone 2 has no replication, so the log check always passes.
-        VoteHandler votes = new VoteHandler(state, () -> 0, () -> 0);
-        RaftNode node = new RaftNode(id, peers, state, votes, () -> 0, () -> 0, new NodeTransport(id), scheduler,
+        // The state machine starts empty on every start and is rebuilt from the log, as in production.
+        KvStateMachine stateMachine = new KvStateMachine();
+        RaftNode node = new RaftNode(id, peers, state, raftLog, stateMachine, new NodeTransport(id), scheduler,
                 random, config);
         incarnations.merge(id, 1, Integer::sum);
-        running.put(id, new Member(node, state));
+        running.put(id, new Member(node, state, raftLog, stateMachine));
         node.start();
         scheduler.runPending();
     }
@@ -138,6 +142,23 @@ final class SimulatedCluster {
         }
         member.node().stop();
         scheduler.runPending();
+        closeLog(member);
+    }
+
+    /** Stops every running node and closes its log (the temp directory can then be deleted on Windows). */
+    @Override
+    public void close() {
+        for (String id : List.copyOf(running.keySet())) {
+            crash(id);
+        }
+    }
+
+    private static void closeLog(Member member) {
+        try {
+            member.raftLog().close();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     // ---- network faults ----

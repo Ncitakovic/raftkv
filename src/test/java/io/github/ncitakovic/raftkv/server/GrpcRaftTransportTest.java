@@ -11,13 +11,14 @@ import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
 import io.github.ncitakovic.raftkv.api.v1.RaftGrpc;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
+import io.github.ncitakovic.raftkv.log.RaftLog;
 import io.github.ncitakovic.raftkv.raft.ExecutorScheduler;
 import io.github.ncitakovic.raftkv.raft.PersistentState;
 import io.github.ncitakovic.raftkv.raft.RaftConfig;
 import io.github.ncitakovic.raftkv.raft.RaftNode;
 import io.github.ncitakovic.raftkv.raft.RaftStatus;
 import io.github.ncitakovic.raftkv.raft.Role;
-import io.github.ncitakovic.raftkv.raft.VoteHandler;
+import io.github.ncitakovic.raftkv.store.KvStateMachine;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.Status;
@@ -58,6 +59,7 @@ class GrpcRaftTransportTest {
     private ExecutorScheduler scheduler;
     private RaftNode nodeB;
     private GrpcRaftTransport transport;
+    private RaftLog raftLog;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -65,7 +67,8 @@ class GrpcRaftTransportTest {
         scheduler = ExecutorScheduler.singleThread("raft-b");
         // b's own outgoing RPCs are never used in these tests.
         GrpcRaftTransport unused = new GrpcRaftTransport(Map.of(), CALL_TIMEOUT);
-        nodeB = new RaftNode("b", List.of("a", "c"), state, new VoteHandler(state, () -> 0), () -> 0, () -> 0,
+        raftLog = RaftLog.open(dir.resolve("raft-log"));
+        nodeB = new RaftNode("b", List.of("a", "c"), state, raftLog, new KvStateMachine(),
                 unused, scheduler, new SplittableRandom(1), QUIET);
         nodeB.start();
 
@@ -75,11 +78,12 @@ class GrpcRaftTransportTest {
     }
 
     @AfterEach
-    void tearDown() {
+    void tearDown() throws Exception {
         transport.close();
         channels.forEach(ManagedChannel::shutdownNow);
         servers.forEach(Server::shutdownNow);
         scheduler.close();
+        raftLog.close();
     }
 
     private ManagedChannel channel(String serverName) {
