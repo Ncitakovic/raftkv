@@ -9,13 +9,18 @@ import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
+import io.github.ncitakovic.raftkv.log.Command;
+import io.github.ncitakovic.raftkv.log.RaftLog;
+import io.github.ncitakovic.raftkv.store.KvStateMachine;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -36,6 +41,8 @@ class RaftNodeTest {
 
     private Path stateDir;
     private PersistentState state;
+    private RaftLog raftLog;
+    private KvStateMachine stateMachine;
     private FakeScheduler scheduler;
     private InMemoryTransport transport;
     private RaftNode node;
@@ -44,8 +51,15 @@ class RaftNodeTest {
     void setUp() throws IOException {
         stateDir = dir.resolve("n1");
         state = PersistentState.open(stateDir);
+        raftLog = RaftLog.open(dir.resolve("n1-log").resolve("raft-log")); // apart from stateDir, which one test deletes
+        stateMachine = new KvStateMachine();
         scheduler = new FakeScheduler();
         transport = new InMemoryTransport();
+    }
+
+    @AfterEach
+    void closeLog() throws IOException {
+        raftLog.close(); // Windows cannot delete the temp directory while the file is open
     }
 
     // ---- helpers ----
@@ -55,9 +69,16 @@ class RaftNodeTest {
         startNode(peers, 0, 0);
     }
 
+    /** Node "n1" whose log holds {@code lastIndex} entries, all of term {@code lastTerm}. */
     private void startNode(List<String> peers, long lastIndex, long lastTerm) {
-        VoteHandler votes = new VoteHandler(state, () -> lastIndex, () -> lastTerm);
-        node = new RaftNode("n1", peers, state, votes, () -> lastIndex, () -> lastTerm, transport, scheduler,
+        try {
+            for (long i = 0; i < lastIndex; i++) {
+                raftLog.append(lastTerm, Command.put("k" + i, new byte[0]));
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        node = new RaftNode("n1", peers, state, raftLog, stateMachine, transport, scheduler,
                 new FixedRandom(TIMEOUT), RaftConfig.defaults());
         node.start();
         scheduler.runPending();
@@ -215,7 +236,7 @@ class RaftNodeTest {
     }
 
     @Test
-    void preVoteAndRequestVoteCarryLastLogIndexAndTermFromTheSuppliers() {
+    void preVoteAndRequestVoteCarryLastLogIndexAndTermFromTheLog() {
         startNode(List.of("n2", "n3"), 7, 3);
         scheduler.advance(TIMEOUT);
         RequestVoteRequest pre = lastSent("n2", true).request();
@@ -404,9 +425,9 @@ class RaftNodeTest {
 
     @Test
     void leaderSeeingAHigherTermInARequestBecomesFollower() throws Exception {
-        startLeader();
+        startLeader(); // its log now holds its NOOP: index 1, term 1
 
-        RequestVoteResponse reply = requestVoteFrom("n3", 3, 0, 0);
+        RequestVoteResponse reply = requestVoteFrom("n3", 3, 1, 1);
 
         assertTrue(reply.getVoteGranted());
         assertEquals(new RaftStatus(Role.FOLLOWER, 3, Optional.empty()), node.status());
@@ -534,10 +555,9 @@ class RaftNodeTest {
 
     @Test
     void rejectsAnInvalidPeerList() {
-        VoteHandler votes = new VoteHandler(state, () -> 0);
-        assertThrows(IllegalArgumentException.class, () -> new RaftNode("n1", List.of("n2", "n1"), state, votes,
-                () -> 0, () -> 0, transport, scheduler, new FixedRandom(TIMEOUT), RaftConfig.defaults()));
-        assertThrows(IllegalArgumentException.class, () -> new RaftNode("n1", List.of("n2", "n2"), state, votes,
-                () -> 0, () -> 0, transport, scheduler, new FixedRandom(TIMEOUT), RaftConfig.defaults()));
+        assertThrows(IllegalArgumentException.class, () -> new RaftNode("n1", List.of("n2", "n1"), state, raftLog,
+                stateMachine, transport, scheduler, new FixedRandom(TIMEOUT), RaftConfig.defaults()));
+        assertThrows(IllegalArgumentException.class, () -> new RaftNode("n1", List.of("n2", "n2"), state, raftLog,
+                stateMachine, transport, scheduler, new FixedRandom(TIMEOUT), RaftConfig.defaults()));
     }
 }

@@ -2,6 +2,7 @@ package io.github.ncitakovic.raftkv.store;
 
 import io.github.ncitakovic.raftkv.log.Command;
 import io.github.ncitakovic.raftkv.log.LogEntry;
+import io.github.ncitakovic.raftkv.raft.StateMachine;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -12,7 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * is what Raft relies on: consensus agrees on the order of commands, and each node applies them to
  * its own copy of this class.
  */
-public final class KvStateMachine {
+public final class KvStateMachine implements StateMachine {
 
     private final ConcurrentHashMap<String, byte[]> data = new ConcurrentHashMap<>();
     private volatile long lastApplied;
@@ -22,6 +23,7 @@ public final class KvStateMachine {
      *
      * @return true if the entry changed an existing key (for DELETE: the key existed)
      */
+    @Override
     public synchronized boolean apply(LogEntry entry) {
         if (entry.index() != lastApplied + 1) {
             throw new IllegalStateException(

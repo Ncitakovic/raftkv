@@ -4,26 +4,34 @@ import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
+import io.github.ncitakovic.raftkv.log.Command;
+import io.github.ncitakovic.raftkv.log.LogEntry;
+import io.github.ncitakovic.raftkv.log.RaftLog;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
-import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Leader election: the FOLLOWER → CANDIDATE → LEADER state machine (Raft paper §5.2, Figure 4).
- * Log replication is not part of it yet; {@code AppendEntries} is only a heartbeat.
+ * A Raft node: leader election (Raft paper §5.2, with PreVote) and log replication (§5.3, §5.4).
+ *
+ * <p><b>Election.</b>
  *
  * <ul>
  *   <li><b>Follower.</b> Waits a random election timeout (150–300 ms by default). The timer is
@@ -38,30 +46,52 @@ import org.slf4j.LoggerFactory;
  *       ({@link PersistentState#startElection}), asks every peer for a vote, and starts a new
  *       random timeout. With votes from a majority (its own included) it becomes leader; if the
  *       timeout expires first (a split vote), it goes back to a PreVote round.
- *   <li><b>Leader.</b> Sends a heartbeat to every peer at once, then every 50 ms by default.
  *   <li><b>Any role.</b> A real request or response carrying a higher term moves the node to that term
  *       and makes it a follower.
  * </ul>
  *
- * <p><b>One thread.</b> All state is read and changed only by tasks on the {@link Scheduler}, which
- * runs them one at a time. Incoming RPCs ({@link #onRequestVote}, {@link #onAppendEntries}) and
- * responses from the {@link RaftTransport} are handed to that thread; nothing here needs a lock.
- * {@link #status()} is a snapshot published for other threads.
+ * <p><b>Replication.</b>
  *
- * <p><b>Durability.</b> A term or vote is fsync'd by {@link PersistentState} before any reply is
- * sent or any RequestVote is sent. If that write fails, the node stops (fail-stop): carrying on
- * without a durable term or vote could let it vote twice in one term.
+ * <ul>
+ *   <li><b>Leader.</b> On election it appends a {@code NOOP} entry of its own term: entries of earlier
+ *       terms can only be committed through an entry of the current term. It keeps {@code nextIndex}
+ *       and {@code matchIndex} per follower and sends each one the entries from its
+ *       {@code nextIndex} on, at once after every append and every 50 ms (an empty request is the
+ *       heartbeat). A rejection moves {@code nextIndex} back to the follower's {@code conflict_index}.
+ *   <li><b>Commit</b> (§5.4.2). An entry is committed once it is on a majority (the leader's own
+ *       log included) <i>and</i> it is from the leader's current term. Older entries become committed
+ *       with it, as its prefix. Counting replicas of an older-term entry is not safe (Figure 8).
+ *   <li><b>Follower.</b> {@link AppendEntriesHandler} applies the log rules; the commit index follows
+ *       the leader's up to the last entry it has verified.
+ *   <li><b>Apply.</b> Committed entries go to the {@link StateMachine} in order, exactly once, on
+ *       this node's Raft thread. {@link #propose} completes when its entry is applied.
+ *   <li><b>Step-down.</b> Proposals still waiting fail with {@link OutcomeUnknownException}: their
+ *       entries may still be committed by the next leader.
+ * </ul>
+ *
+ * <p><b>One thread.</b> All state is read and changed only by tasks on the {@link Scheduler}, which
+ * runs them one at a time. Incoming RPCs, proposals and transport responses are handed to that
+ * thread; nothing here needs a lock. {@link #status()} is a snapshot published for other threads.
+ *
+ * <p><b>Durability.</b> A term or vote is fsync'd by {@link PersistentState} before any reply or
+ * RequestVote is sent, and log entries are fsync'd by {@link RaftLog} before a follower replies or
+ * a leader counts itself. If a write fails, the node stops (fail-stop): carrying on without durable
+ * state could let it vote twice in one term or count an entry it does not have.
  */
 public final class RaftNode {
 
     private static final Logger log = LoggerFactory.getLogger(RaftNode.class);
 
+    /** Most entries sent in one AppendEntries; the rest follow as soon as the reply arrives. */
+    static final int MAX_ENTRIES_PER_REQUEST = 64;
+
     private final String selfId;
     private final List<String> peerIds;
     private final PersistentState state;
+    private final RaftLog raftLog;
+    private final StateMachine stateMachine;
     private final VoteHandler voteHandler;
-    private final LongSupplier lastLogIndex;
-    private final LongSupplier lastLogTerm;
+    private final AppendEntriesHandler appendHandler;
     private final RaftTransport transport;
     private final Scheduler scheduler;
     private final RandomGenerator random;
@@ -81,21 +111,28 @@ public final class RaftNode {
     private long lastLeaderContactMs; // scheduler time of the latest one
     private Cancellable electionTimer; // null = not running (a leader has none)
     private Cancellable heartbeatTimer; // leader only
+    // Volatile state (Figure 2): rebuilt after a restart, as the leader's commit index becomes known.
+    private long commitIndex;
+    private long lastApplied;
+    // Leader only: reset on every election.
+    private final Map<String, Long> nextIndex = new HashMap<>();
+    private final Map<String, Long> matchIndex = new HashMap<>();
+    private final NavigableMap<Long, CompletableFuture<Applied>> pending = new TreeMap<>();
 
     private volatile RaftStatus status;
+    private volatile long publishedCommitIndex;
+    private volatile long publishedLastApplied;
 
     /**
      * @param selfId this node's ID, as stored in {@code votedFor} and sent as {@code candidate_id}
      * @param peerIds the other members of the cluster (not including this node)
-     * @param voteHandler decides incoming RequestVotes; must use the same {@code state} and log
-     *     suppliers as this node
-     * @param lastLogIndex index of the last entry in this node's log, 0 if empty
-     * @param lastLogTerm term of the last entry in this node's log, 0 if empty
+     * @param raftLog this node's log; used only on the Raft thread from now on
+     * @param stateMachine receives committed entries from index 1 on; must start empty
      * @param random source of election timeouts; used only on the Raft thread
      */
-    public RaftNode(String selfId, Collection<String> peerIds, PersistentState state, VoteHandler voteHandler,
-            LongSupplier lastLogIndex, LongSupplier lastLogTerm, RaftTransport transport, Scheduler scheduler,
-            RandomGenerator random, RaftConfig config) {
+    public RaftNode(String selfId, Collection<String> peerIds, PersistentState state, RaftLog raftLog,
+            StateMachine stateMachine, RaftTransport transport, Scheduler scheduler, RandomGenerator random,
+            RaftConfig config) {
         this.selfId = Objects.requireNonNull(selfId, "selfId");
         if (selfId.isBlank()) {
             throw new IllegalArgumentException("selfId must not be blank");
@@ -109,9 +146,10 @@ public final class RaftNode {
         }
         this.peerIds = List.copyOf(peers);
         this.state = Objects.requireNonNull(state, "state");
-        this.voteHandler = Objects.requireNonNull(voteHandler, "voteHandler");
-        this.lastLogIndex = Objects.requireNonNull(lastLogIndex, "lastLogIndex");
-        this.lastLogTerm = Objects.requireNonNull(lastLogTerm, "lastLogTerm");
+        this.raftLog = Objects.requireNonNull(raftLog, "raftLog");
+        this.stateMachine = Objects.requireNonNull(stateMachine, "stateMachine");
+        this.voteHandler = new VoteHandler(state, raftLog::lastIndex, raftLog::lastTerm);
+        this.appendHandler = new AppendEntriesHandler(raftLog);
         this.transport = Objects.requireNonNull(transport, "transport");
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         this.random = Objects.requireNonNull(random, "random");
@@ -134,13 +172,66 @@ public final class RaftNode {
         });
     }
 
-    /** Cancels all timers. Afterwards responses are ignored and incoming RPCs fail. */
+    /**
+     * Cancels all timers and fails proposals still waiting (outcome unknown). Afterwards responses
+     * are ignored, and incoming RPCs and new proposals fail.
+     */
     public void stop() {
-        scheduler.execute(this::stopNow);
+        scheduler.execute(() -> stopNow("node " + selfId + " stopped"));
     }
 
     public RaftStatus status() {
         return status;
+    }
+
+    /** Highest log index known to be committed; may lag the Raft thread slightly. */
+    public long commitIndex() {
+        return publishedCommitIndex;
+    }
+
+    /** Highest log index applied to the state machine; may lag the Raft thread slightly. */
+    public long lastApplied() {
+        return publishedLastApplied;
+    }
+
+    // ---- client proposals ----
+
+    /**
+     * Appends {@code command} to the log if this node is the leader, and completes when the command
+     * is committed and applied. The future fails with:
+     *
+     * <ul>
+     *   <li>{@link NotLeaderException} if this node is not the leader: nothing was written;
+     *   <li>{@link OutcomeUnknownException} if the node stepped down or stopped before the entry was
+     *       committed: it may still be committed later;
+     *   <li>{@link IllegalStateException} if the node is not running: nothing was written.
+     * </ul>
+     */
+    public CompletableFuture<Applied> propose(Command command) {
+        Objects.requireNonNull(command, "command");
+        CompletableFuture<Applied> result = new CompletableFuture<>();
+        scheduler.execute(() -> {
+            if (!running(result)) {
+                return;
+            }
+            if (role != Role.LEADER) {
+                result.completeExceptionally(new NotLeaderException(selfId, Optional.ofNullable(leaderId)));
+                return;
+            }
+            long index;
+            try {
+                index = raftLog.append(state.currentTerm(), command);
+            } catch (IOException e) {
+                // The record may or may not have reached the disk before the failure.
+                result.completeExceptionally(new OutcomeUnknownException("node " + selfId + " could not write its log", e));
+                failStop(e);
+                return;
+            }
+            pending.put(index, result);
+            advanceCommitIndex(); // a single-node cluster commits at once
+            sendAppendEntriesToAll();
+        });
+        return result;
     }
 
     // ---- incoming RPCs ----
@@ -166,7 +257,7 @@ public final class RaftNode {
         return reply;
     }
 
-    /** Handles an AppendEntries (a heartbeat, for now) on the Raft thread; fails like {@link #onRequestVote}. */
+    /** Handles an AppendEntries from a leader on the Raft thread; fails like {@link #onRequestVote}. */
     public CompletableFuture<AppendEntriesResponse> onAppendEntries(AppendEntriesRequest request) {
         Objects.requireNonNull(request, "request");
         CompletableFuture<AppendEntriesResponse> reply = new CompletableFuture<>();
@@ -176,7 +267,9 @@ public final class RaftNode {
             }
             try {
                 reply.complete(handleAppendEntries(request));
-            } catch (IOException e) {
+            } catch (IOException | IllegalStateException e) {
+                // IllegalStateException: a request that would delete a committed entry. That is a bug
+                // somewhere, and stopping is better than losing an acknowledged write.
                 failStop(e);
                 reply.completeExceptionally(e);
             }
@@ -208,7 +301,7 @@ public final class RaftNode {
         // Malformed (proto3 defaults for missing fields) or from a deposed leader: refuse, and send our
         // term so a stale leader steps down. Nothing changes here, and the timer keeps running.
         if (request.getTerm() < 1 || request.getLeaderId().isBlank() || request.getTerm() < state.currentTerm()) {
-            return appendEntriesReply(false);
+            return appendEntriesReply(false, 0, 0);
         }
         if (request.getTerm() > state.currentTerm()) {
             state.advanceTerm(request.getTerm());
@@ -218,11 +311,22 @@ public final class RaftNode {
         lastLeaderContactMs = scheduler.nowMillis();
         resetElectionTimer();
         becomeFollower(request.getLeaderId());
-        return appendEntriesReply(true);
+
+        AppendEntriesHandler.Result result = appendHandler.handle(request, commitIndex);
+        if (result.commitIndex() > commitIndex) {
+            commitIndex = result.commitIndex();
+            applyCommitted();
+        }
+        return appendEntriesReply(result.success(), result.matchIndex(), result.conflictIndex());
     }
 
-    private AppendEntriesResponse appendEntriesReply(boolean success) {
-        return AppendEntriesResponse.newBuilder().setTerm(state.currentTerm()).setSuccess(success).build();
+    private AppendEntriesResponse appendEntriesReply(boolean success, long matchIndex, long conflictIndex) {
+        return AppendEntriesResponse.newBuilder()
+                .setTerm(state.currentTerm())
+                .setSuccess(success)
+                .setMatchIndex(matchIndex)
+                .setConflictIndex(conflictIndex)
+                .build();
     }
 
     /**
@@ -241,9 +345,10 @@ public final class RaftNode {
     // ---- role changes ----
 
     /**
-     * Follows {@code newLeaderId} (null if not yet known). Stops sending heartbeats. A running
-     * election timer keeps running, because only a valid AppendEntries or a granted vote may reset
-     * it; a leader has none, so one is started.
+     * Follows {@code newLeaderId} (null if not yet known). Stops sending heartbeats, and a former
+     * leader fails its waiting proposals (outcome unknown). A running election timer keeps running,
+     * because only a valid AppendEntries or a granted vote may reset it; a leader has none, so one
+     * is started.
      */
     private void becomeFollower(String newLeaderId) {
         Role previous = role;
@@ -251,6 +356,11 @@ public final class RaftNode {
         leaderId = newLeaderId;
         votesReceived.clear();
         cancelHeartbeatTimer();
+        if (previous == Role.LEADER) {
+            nextIndex.clear();
+            matchIndex.clear();
+            failPending("node " + selfId + " stepped down before the entry was committed");
+        }
         if (electionTimer == null) {
             resetElectionTimer();
         }
@@ -286,8 +396,8 @@ public final class RaftNode {
                 .setPreVote(true)
                 .setTerm(state.currentTerm() + 1) // the term it would campaign in; not adopted by anyone
                 .setCandidateId(selfId)
-                .setLastLogIndex(lastLogIndex.getAsLong())
-                .setLastLogTerm(lastLogTerm.getAsLong())
+                .setLastLogIndex(raftLog.lastIndex())
+                .setLastLogTerm(raftLog.lastTerm())
                 .build();
         for (String peer : peerIds) {
             send(() -> transport.requestVote(peer, request),
@@ -314,8 +424,8 @@ public final class RaftNode {
         RequestVoteRequest request = RequestVoteRequest.newBuilder()
                 .setTerm(electionTerm)
                 .setCandidateId(selfId)
-                .setLastLogIndex(lastLogIndex.getAsLong())
-                .setLastLogTerm(lastLogTerm.getAsLong())
+                .setLastLogIndex(raftLog.lastIndex())
+                .setLastLogTerm(raftLog.lastTerm())
                 .build();
         for (String peer : peerIds) {
             send(() -> transport.requestVote(peer, request),
@@ -328,9 +438,21 @@ public final class RaftNode {
         leaderId = selfId;
         votesReceived.clear();
         cancelElectionTimer();
+        for (String peer : peerIds) {
+            nextIndex.put(peer, raftLog.lastIndex() + 1);
+            matchIndex.put(peer, 0L);
+        }
         publishStatus();
         logRoleChange();
-        sendHeartbeats();
+        // The NOOP lets this leader commit entries of earlier terms, and tells it the commit index.
+        try {
+            raftLog.append(state.currentTerm(), Command.noop());
+        } catch (IOException e) {
+            failStop(e);
+            return;
+        }
+        advanceCommitIndex(); // a single-node cluster commits at once
+        sendAppendEntriesToAll();
         heartbeatTimer = scheduler.schedule(config.heartbeatInterval(), this::onHeartbeatTimer);
     }
 
@@ -361,7 +483,7 @@ public final class RaftNode {
         if (stopped || role != Role.LEADER) {
             return;
         }
-        sendHeartbeats();
+        sendAppendEntriesToAll();
         heartbeatTimer = scheduler.schedule(config.heartbeatInterval(), this::onHeartbeatTimer);
     }
 
@@ -379,16 +501,130 @@ public final class RaftNode {
         }
     }
 
-    // ---- outgoing RPCs and their responses ----
+    // ---- replication (leader) ----
 
-    private void sendHeartbeats() {
-        long term = state.currentTerm();
-        AppendEntriesRequest request = AppendEntriesRequest.newBuilder().setTerm(term).setLeaderId(selfId).build();
+    private void sendAppendEntriesToAll() {
         for (String peer : peerIds) {
-            send(() -> transport.appendEntries(peer, request),
-                    (response, error) -> onAppendEntriesResponse(peer, response, error));
+            sendAppendEntries(peer);
         }
     }
+
+    /** Sends {@code peer} the entries from its nextIndex on (none: a heartbeat), with the commit index. */
+    private void sendAppendEntries(String peer) {
+        long term = state.currentTerm();
+        long next = nextIndex.get(peer);
+        long prev = next - 1;
+        AppendEntriesRequest.Builder request = AppendEntriesRequest.newBuilder()
+                .setTerm(term)
+                .setLeaderId(selfId)
+                .setPrevLogIndex(prev)
+                .setPrevLogTerm(raftLog.termAt(prev))
+                .setLeaderCommit(commitIndex);
+        for (LogEntry entry : raftLog.entriesFrom(next, MAX_ENTRIES_PER_REQUEST)) {
+            request.addEntries(EntryCodec.toProto(entry));
+        }
+        AppendEntriesRequest built = request.build();
+        send(() -> transport.appendEntries(peer, built),
+                (response, error) -> onAppendEntriesResponse(peer, term, response, error));
+    }
+
+    private void onAppendEntriesResponse(String peer, long requestTerm, AppendEntriesResponse response,
+            Throwable error) {
+        if (stopped) {
+            return;
+        }
+        if (error != null) {
+            log.debug("node {}: AppendEntries to {} failed: {}", selfId, peer, error.toString());
+            return; // the next heartbeat retries
+        }
+        try {
+            if (stepDownIfNewerTerm(response.getTerm())) {
+                return;
+            }
+        } catch (IOException e) {
+            failStop(e);
+            return;
+        }
+        // Only replies to this leadership count: not after stepping down, nor from an earlier term of ours.
+        if (role != Role.LEADER || state.currentTerm() != requestTerm) {
+            return;
+        }
+        long next = nextIndex.get(peer);
+        long match = matchIndex.get(peer);
+        if (response.getSuccess()) {
+            // Replies can arrive out of order: matchIndex only ever goes up.
+            long reported = Math.min(response.getMatchIndex(), raftLog.lastIndex());
+            if (reported > match) {
+                matchIndex.put(peer, reported);
+                advanceCommitIndex();
+            }
+            nextIndex.put(peer, Math.max(next, matchIndex.get(peer) + 1));
+            if (nextIndex.get(peer) <= raftLog.lastIndex()) {
+                sendAppendEntries(peer); // more to send: do not wait for the heartbeat
+            }
+        } else if (response.getConflictIndex() > 0) {
+            // Move back, but never below what the follower is known to hold, nor forward (a stale reply).
+            long retry = Math.max(match + 1, Math.min(response.getConflictIndex(), raftLog.lastIndex() + 1));
+            if (retry < next) {
+                nextIndex.put(peer, retry);
+                sendAppendEntries(peer);
+            }
+        } else {
+            log.warn("node {}: {} rejected an AppendEntries of term {} as malformed", selfId, peer, requestTerm);
+        }
+    }
+
+    /**
+     * Commits the highest entry that is on a majority and is from the current term (§5.4.2). Entries
+     * of earlier terms are never counted directly; they are committed as the prefix of such an entry.
+     */
+    private void advanceCommitIndex() {
+        if (role != Role.LEADER) {
+            return;
+        }
+        long term = state.currentTerm();
+        for (long n = raftLog.lastIndex(); n > commitIndex; n--) {
+            if (raftLog.termAt(n) != term) {
+                break; // terms only go down from here: nothing below may be counted (Figure 8)
+            }
+            int replicas = 1; // this leader: its entries are fsync'd before they are sent
+            for (String peer : peerIds) {
+                if (matchIndex.get(peer) >= n) {
+                    replicas++;
+                }
+            }
+            if (replicas >= majority) {
+                commitIndex = n;
+                applyCommitted();
+                return;
+            }
+        }
+    }
+
+    /** Applies entries up to the commit index, in order, and completes the proposals waiting for them. */
+    private void applyCommitted() {
+        while (lastApplied < commitIndex) {
+            LogEntry entry = raftLog.entry(lastApplied + 1);
+            boolean existed = stateMachine.apply(entry);
+            lastApplied = entry.index();
+            CompletableFuture<Applied> proposal = pending.remove(entry.index());
+            if (proposal != null) {
+                proposal.complete(new Applied(entry.index(), existed));
+            }
+        }
+        publishedCommitIndex = commitIndex;
+        publishedLastApplied = lastApplied;
+    }
+
+    private void failPending(String reason) {
+        List<CompletableFuture<Applied>> waiting = new ArrayList<>(pending.values());
+        pending.clear();
+        for (CompletableFuture<Applied> proposal : waiting) {
+            proposal.completeExceptionally(new OutcomeUnknownException(reason));
+        }
+    }
+
+    // ---- elections: responses ----
 
     private void onVoteResponse(String peer, long electionTerm, RequestVoteResponse response, Throwable error) {
         if (stopped) {
@@ -439,21 +675,6 @@ public final class RaftNode {
         }
     }
 
-    private void onAppendEntriesResponse(String peer, AppendEntriesResponse response, Throwable error) {
-        if (stopped) {
-            return;
-        }
-        if (error != null) {
-            log.debug("node {}: AppendEntries to {} failed: {}", selfId, peer, error.toString());
-            return; // the next heartbeat retries
-        }
-        try {
-            stepDownIfNewerTerm(response.getTerm());
-        } catch (IOException e) {
-            failStop(e);
-        }
-    }
-
     /** Any message from a newer term: adopt it and follow, leader still unknown. */
     private boolean stepDownIfNewerTerm(long term) throws IOException {
         if (term <= state.currentTerm()) {
@@ -489,15 +710,20 @@ public final class RaftNode {
         return false;
     }
 
-    private void failStop(IOException e) {
-        log.error("node {} could not persist its Raft state and is stopping", selfId, e);
-        stopNow();
+    private void failStop(Exception e) {
+        if (e instanceof IOException) {
+            log.error("node {} could not persist its Raft state and is stopping", selfId, e);
+        } else {
+            log.error("node {} found its Raft state inconsistent and is stopping", selfId, e);
+        }
+        stopNow("node " + selfId + " stopped after an error: " + e);
     }
 
-    private void stopNow() {
+    private void stopNow(String reason) {
         stopped = true;
         cancelElectionTimer();
         cancelHeartbeatTimer();
+        failPending(reason);
     }
 
     private void publishStatus() {

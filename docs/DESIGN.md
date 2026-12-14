@@ -260,13 +260,26 @@ As built (`AppendEntriesHandler`; the term checks stay in `RaftNode`, which wire
 - **A committed entry is never deleted.** If a request would delete one, that can only be a bug elsewhere; the handler throws instead of losing an acknowledged write.
 - **Mutation check:** deleting on every overlap (without comparing terms) fails the delayed-request test, and reporting the last index as `matchIndex` fails 2 tests.
 
-### 4.4 Replication and commit (leader side)
+### 4.4 Replication and commit (leader side) (done)
 
 - The leader keeps `nextIndex` and `matchIndex` per follower. On a rejection it moves `nextIndex` back (using `conflict_index`) and retries.
 - On becoming leader it appends a **`NOOP` entry of its own term**. Entries from earlier terms are committed only through it (next point), and ReadIndex needs it (§4.6).
 - An entry is **committed** once it is stored on a majority **and it is from the leader's current term** (Raft paper §5.4.2, Figure 8). Older entries become committed indirectly, as the prefix of a current-term entry.
 - Committed entries are applied to the state machine **on the Raft thread**, in order, exactly once.
 - `RaftNode.propose(Command)` returns a future that completes when the entry is applied.
+
+As built:
+
+- **`RaftNode` owns the log.** It takes a `RaftLog` and a `StateMachine` (`KvStateMachine` implements it) instead of the milestone-2 `lastLogIndex`/`lastLogTerm` suppliers, and builds its `VoteHandler` and `AppendEntriesHandler` from them. `lastLogTerm` in `RequestVote` is now the real term of the last entry.
+- **Sending.** Each follower gets the entries from its `nextIndex` on, at most 64 per request, with `leaderCommit`. The leader sends at once after every append (a proposal or its NOOP), after every success that leaves the follower behind, and after every rejection that moves `nextIndex` back; otherwise every 50 ms, which is also the heartbeat. More than one request to the same follower can be in flight. That is harmless, because the follower's rules are idempotent (§4.3).
+- **Replies.** A reply counts only if the leader is still leader in the term the request was sent in. `matchIndex` only goes up, so a late reply cannot lower it. `nextIndex` moves back to `conflict_index`, but never below `matchIndex + 1`, and a stale rejection never moves it forward.
+- **Commit.** The leader looks for the highest index `n > commitIndex` held by a majority, counting its own log, which is fsync'd before anything is sent. It stops at the first entry from an older term, because terms only go down towards the start of the log, so no older entry is ever counted directly.
+- **Commit index after a restart.** It is not stored. A restarted node starts with an empty state machine and re-applies the log from index 1 as it learns the commit index: a leader through its NOOP, a follower through `leader_commit`.
+- **Failures.** A proposal to a node that is not the leader fails with `NotLeaderException` (with the leader ID if known; nothing written). A proposal whose leader steps down or stops fails with `OutcomeUnknownException` (§4.5). If writing the log fails, the node stops. An AppendEntries that would delete a committed entry stops the node too, instead of losing an acknowledged write.
+- **Server wiring.** In cluster mode the server opens `raft-log` next to the term and vote, but client writes still go to `DurableKvStore` until step 6, so the Raft log holds only the leaders' NOOPs for now.
+- **Tests.** `RaftNodeReplicationTest` has 17 tests: NOOP, majority commit, Figure 8 at the unit level, late and stale replies, catching up from `conflict_index`, batching, proposals on a leader, a follower and a single node, step-down and stop, follower apply, rebuilding after a restart, and refusing to delete a committed entry.
+  - **Mutation check:** dropping the current-term rule fails the Figure 8 test, and not failing proposals on step-down fails the step-down test.
+  - **Test harness:** `junit-platform.properties` now sets a 60 s timeout per test, so a future that a bug never completes fails the test instead of hanging the build. A mutation run did hang this way.
 
 ### 4.5 When a leader steps down with writes in flight
 

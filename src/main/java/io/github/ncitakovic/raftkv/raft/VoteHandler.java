@@ -47,20 +47,10 @@ public final class VoteHandler {
 
     /**
      * @param state this node's durable term and vote
-     * @param lastLogIndex index of the last entry in this node's log, 0 if empty (in production
-     *     {@code DurableKvStore::lastIndex})
+     * @param lastLogIndex index of the last entry in this node's log, 0 if empty
+     * @param lastLogTerm term of the last entry in this node's log, 0 if empty
      */
-    public VoteHandler(PersistentState state, LongSupplier lastLogIndex) {
-        // TODO(milestone 3): log entries do not carry a term yet, so every entry counts as term 0.
-        //  Once LogEntry gains a term, pass the term of the last entry here instead.
-        this(state, lastLogIndex, () -> 0L);
-    }
-
-    /**
-     * Lets the term of the last log entry be supplied explicitly. Package-private for tests until
-     * milestone 3, when log entries get a term and this becomes the production constructor.
-     */
-    VoteHandler(PersistentState state, LongSupplier lastLogIndex, LongSupplier lastLogTerm) {
+    public VoteHandler(PersistentState state, LongSupplier lastLogIndex, LongSupplier lastLogTerm) {
         this.state = Objects.requireNonNull(state, "state");
         this.lastLogIndex = Objects.requireNonNull(lastLogIndex, "lastLogIndex");
         this.lastLogTerm = Objects.requireNonNull(lastLogTerm, "lastLogTerm");

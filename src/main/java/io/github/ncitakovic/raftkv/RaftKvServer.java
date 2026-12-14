@@ -1,15 +1,16 @@
 package io.github.ncitakovic.raftkv;
 
+import io.github.ncitakovic.raftkv.log.RaftLog;
 import io.github.ncitakovic.raftkv.raft.ClusterConfig;
 import io.github.ncitakovic.raftkv.raft.ExecutorScheduler;
 import io.github.ncitakovic.raftkv.raft.PersistentState;
 import io.github.ncitakovic.raftkv.raft.RaftConfig;
 import io.github.ncitakovic.raftkv.raft.RaftNode;
-import io.github.ncitakovic.raftkv.raft.VoteHandler;
 import io.github.ncitakovic.raftkv.server.GrpcRaftTransport;
 import io.github.ncitakovic.raftkv.server.KeyValueService;
 import io.github.ncitakovic.raftkv.server.RaftService;
 import io.github.ncitakovic.raftkv.store.DurableKvStore;
+import io.github.ncitakovic.raftkv.store.KvStateMachine;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
@@ -53,7 +54,8 @@ public final class RaftKvServer {
     private final Optional<RaftParts> raft;
 
     /** Everything that exists only when the node is part of a cluster. */
-    private record RaftParts(RaftNode node, Server server, ExecutorScheduler scheduler, GrpcRaftTransport transport) {}
+    private record RaftParts(RaftNode node, Server server, ExecutorScheduler scheduler, GrpcRaftTransport transport,
+            RaftLog raftLog) {}
 
     /** A single node without Raft, as in milestone 1. */
     public RaftKvServer(int port, Path dataDir) throws IOException {
@@ -72,16 +74,16 @@ public final class RaftKvServer {
 
     private RaftParts createRaft(ClusterConfig cluster, Path dataDir) throws IOException {
         PersistentState state = PersistentState.open(dataDir);
-        // TODO(milestone 3): log entries carry no term yet, so the last log term is 0 (as in VoteHandler).
-        VoteHandler votes = new VoteHandler(state, store::lastIndex);
+        // Until step 6 routes client writes through Raft, the Raft log holds only the leaders' NOOPs.
+        RaftLog raftLog = RaftLog.open(dataDir.resolve("raft-log"));
         ExecutorScheduler scheduler = ExecutorScheduler.singleThread("raft-" + cluster.nodeId());
         GrpcRaftTransport transport = GrpcRaftTransport.connect(cluster.peers(), RAFT_RPC_TIMEOUT);
-        RaftNode node = new RaftNode(cluster.nodeId(), cluster.peers().keySet(), state, votes, store::lastIndex,
-                () -> 0, transport, scheduler, new SplittableRandom(), RaftConfig.defaults());
+        RaftNode node = new RaftNode(cluster.nodeId(), cluster.peers().keySet(), state, raftLog,
+                new KvStateMachine(), transport, scheduler, new SplittableRandom(), RaftConfig.defaults());
         Server raftServer = ServerBuilder.forPort(cluster.raftPort())
                 .addService(new RaftService(node))
                 .build();
-        return new RaftParts(node, raftServer, scheduler, transport);
+        return new RaftParts(node, raftServer, scheduler, transport, raftLog);
     }
 
     public void start() throws IOException {
@@ -106,6 +108,7 @@ public final class RaftKvServer {
             parts.server().awaitTermination(5, TimeUnit.SECONDS);
             parts.scheduler().close();
             parts.transport().close();
+            parts.raftLog().close();
         }
         if (!server.awaitTermination(10, TimeUnit.SECONDS)) {
             server.shutdownNow();

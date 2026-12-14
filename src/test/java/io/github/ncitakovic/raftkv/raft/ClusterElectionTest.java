@@ -8,10 +8,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.LongStream;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -37,8 +39,20 @@ class ClusterElectionTest {
         return LongStream.rangeClosed(1, 50);
     }
 
+    private final List<SimulatedCluster> clusters = new ArrayList<>();
+
+    @AfterEach
+    void closeClusters() {
+        clusters.forEach(SimulatedCluster::close);
+    }
+
     private SimulatedCluster cluster(long seed) {
-        return new SimulatedCluster(dir, IDS, seed);
+        return track(new SimulatedCluster(dir, IDS, seed));
+    }
+
+    private SimulatedCluster track(SimulatedCluster cluster) {
+        clusters.add(cluster);
+        return cluster;
     }
 
     private static List<String> others(String id) {
@@ -181,7 +195,7 @@ class ClusterElectionTest {
     void splitVoteIsResolvedInALaterRound(long seed) {
         // Every message takes exactly 5 ms here, so the timing below is exact; later election
         // timeouts are still random per seed.
-        SimulatedCluster cluster = new SimulatedCluster(dir, IDS, seed, 5);
+        SimulatedCluster cluster = track(new SimulatedCluster(dir, IDS, seed, 5));
         // c is down. a and b time out at the same instant (t = 150) and ask each other for a PreVote.
         // Neither has a leader, so both say yes (t = 155), and at t = 160 both become candidates of
         // term 1 and vote for themselves. Each then refuses the other's real RequestVote (t = 165),
