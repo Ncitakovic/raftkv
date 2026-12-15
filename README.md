@@ -11,7 +11,7 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 ## What works today
 
 - **Leader election (Raft)**: nodes exchange `RequestVote`/`AppendEntries` over gRPC ([`raft.proto`](src/main/proto/raft.proto)), elect one leader per term with randomized timeouts, and replace a failed leader in about 0.25 s. The term and vote are fsync'd before any reply. PreVote keeps a restarted or reconnected node from disrupting a healthy leader.
-- **Simulation tests**: 3-node clusters in one JVM on a fake clock, with crashes, restarts, partitions and client writes, 50 seeds per scenario. After every step they check the Raft safety properties: one leader per term, Log Matching, committed entries never change, State Machine Safety, Leader Completeness, and that acknowledged writes are committed. Includes the Raft paper's Figure 8 case.
+- **Simulation tests**: 3- and 5-node clusters in one JVM on a fake clock, with crashes, restarts, partitions and client writes, on a calm and on a hostile network (delays longer than the election timeout, reordering, duplicated requests), 50 seeds per scenario and network. After every step they check the Raft safety properties: one leader per term, Log Matching, committed entries never change, State Machine Safety, Leader Completeness, and that acknowledged writes are committed. Includes the Raft paper's Figure 8 case.
 - **Log replication (Raft)**: every `Put`/`Delete` goes through the leader's log and is acknowledged only after a majority has fsync'd it and it is applied. A follower answers `FAILED_PRECONDITION` with the leader's ID in the `raftkv-leader-id` trailer. A write whose leader changed before it committed gets `UNAVAILABLE` "outcome unknown", never a false "failed".
 - **Linearizable reads (ReadIndex)**: `Get` is answered by the leader only after a majority confirms it still leads, and only once it has committed an entry of its own term, so a deposed leader never serves stale data.
 - **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services.
@@ -148,7 +148,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 1 | Single-node store: gRPC API, write-ahead log, crash recovery, Docker, CI | ✅ Done |
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
-| 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | 🔨 In progress (plan) |
+| 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | 🔨 In progress (step 1 of 6 done) |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes | ⏳ Planned |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
 
