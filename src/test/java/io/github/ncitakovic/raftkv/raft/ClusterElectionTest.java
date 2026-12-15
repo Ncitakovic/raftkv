@@ -13,6 +13,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
+import io.github.ncitakovic.raftkv.raft.SimulatedCluster.Network;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,8 +38,10 @@ class ClusterElectionTest {
     @TempDir
     Path dir;
 
-    static LongStream seeds() {
-        return LongStream.rangeClosed(1, 50);
+    /** Every scenario on a calm and on a hostile network (long delays, reordering, duplicates), 50 seeds each. */
+    static Stream<Arguments> runs() {
+        return Stream.of(Network.CALM, Network.HOSTILE)
+                .flatMap(network -> LongStream.rangeClosed(1, 50).mapToObj(seed -> Arguments.of(network, seed)));
     }
 
     private final List<SimulatedCluster> clusters = new ArrayList<>();
@@ -46,8 +51,10 @@ class ClusterElectionTest {
         clusters.forEach(SimulatedCluster::close);
     }
 
-    private SimulatedCluster cluster(long seed) {
-        return track(new SimulatedCluster(dir, IDS, seed));
+    private SimulatedCluster cluster(Network network, long seed) {
+        SimulatedCluster cluster = track(new SimulatedCluster(dir, IDS, seed));
+        cluster.network(network);
+        return cluster;
     }
 
     private SimulatedCluster track(SimulatedCluster cluster) {
@@ -60,10 +67,10 @@ class ClusterElectionTest {
     }
 
     // (a)
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void startElectsExactlyOneLeaderThatStays(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void startElectsExactlyOneLeaderThatStays(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
 
         String leader = cluster.awaitStableLeader(ELECTION_LIMIT_MS);
@@ -76,10 +83,10 @@ class ClusterElectionTest {
     }
 
     // (b)
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void crashedLeaderIsReplacedByANewLeaderInAHigherTerm(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void crashedLeaderIsReplacedByANewLeaderInAHigherTerm(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         String oldLeader = cluster.awaitStableLeader(ELECTION_LIMIT_MS);
         long oldTerm = cluster.status(oldLeader).term();
@@ -99,10 +106,10 @@ class ClusterElectionTest {
     }
 
     // (b') PreVote
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void restartedOldLeaderThatHearsNoHeartbeatsDoesNotDisruptTheNewLeader(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void restartedOldLeaderThatHearsNoHeartbeatsDoesNotDisruptTheNewLeader(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         String oldLeader = cluster.awaitStableLeader(ELECTION_LIMIT_MS);
         long oldTerm = cluster.status(oldLeader).term();
@@ -132,10 +139,10 @@ class ClusterElectionTest {
     }
 
     // (c)
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void partitionOneVersusTwoLoneNodeNeitherRaisesTheTermNorDisruptsTheLeader(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void partitionOneVersusTwoLoneNodeNeitherRaisesTheTermNorDisruptsTheLeader(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         String leader = cluster.awaitStableLeader(ELECTION_LIMIT_MS);
         long term = cluster.status(leader).term();
@@ -163,10 +170,10 @@ class ClusterElectionTest {
     }
 
     // (d)
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void isolatedOldLeaderStepsDownWhenItCanReachTheClusterAgain(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void isolatedOldLeaderStepsDownWhenItCanReachTheClusterAgain(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         String oldLeader = cluster.awaitStableLeader(ELECTION_LIMIT_MS);
         long oldTerm = cluster.status(oldLeader).term();
@@ -190,12 +197,13 @@ class ClusterElectionTest {
     }
 
     // (e)
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void splitVoteIsResolvedInALaterRound(long seed) {
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void splitVoteIsResolvedInALaterRound(Network network, long seed) {
         // Every message takes exactly 5 ms here, so the timing below is exact; later election
         // timeouts are still random per seed.
         SimulatedCluster cluster = track(new SimulatedCluster(dir, IDS, seed, 5));
+        // The split vote is forced on a calm network; the later rounds run on the network under test.
         // c is down. a and b time out at the same instant (t = 150) and ask each other for a PreVote.
         // Neither has a leader, so both say yes (t = 155), and at t = 160 both become candidates of
         // term 1 and vote for themselves. Each then refuses the other's real RequestVote (t = 165),
@@ -205,6 +213,7 @@ class ClusterElectionTest {
         cluster.run(160);
         assertEquals(new RaftStatus(Role.CANDIDATE, 1, Optional.empty()), cluster.status("a"));
         assertEquals(new RaftStatus(Role.CANDIDATE, 1, Optional.empty()), cluster.status("b"));
+        cluster.network(network);
 
         // Random timeouts for the next rounds break the tie.
         String leader = cluster.awaitStableLeader(List.of("a", "b"), ELECTION_LIMIT_MS);
@@ -217,10 +226,10 @@ class ClusterElectionTest {
     }
 
     // (f)
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void restartedNodeDoesNotVoteTwiceInTheSameTerm(long seed) throws Exception {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void restartedNodeDoesNotVoteTwiceInTheSameTerm(Network network, long seed) throws Exception {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         String leader = cluster.awaitStableLeader(ELECTION_LIMIT_MS);
         long term = cluster.status(leader).term();

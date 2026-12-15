@@ -405,13 +405,35 @@ Goal: show that an acknowledged write is never lost and that **every history of 
 | Linearizability checking | Our own checker in test code: a Wing–Gong / Knossos-style search with memoization, for a **register per key** (keys are independent, so histories stay small). An operation that ended "outcome unknown" or timed out stays **open**: it may take effect at any point after its call, or never. **Every write attempt writes a unique value**, so checking stays sound without deduplication (§4.9). One checker serves both the simulation and the Docker tests. | Knossos (Clojure) or Porcupine (Go) would add another language and toolchain to the build for little gain. |
 | Container-level faults | **Testcontainers** in a separate Maven profile, `./mvnw verify -Pchaos`, and a separate CI job. Faults: `docker kill` + restart, `docker pause`/`unpause` (a frozen leader, like a long GC pause), `docker network disconnect`/`connect` (a partition). Plain `./mvnw verify` stays fast and needs no Docker. | Scripts around Compose are harder to run in CI and to feed into the checker. Out of scope, written down in §5.5: clock jumps (the nodes use a monotonic clock), disk faults, `tc`/`iptables` (they need `NET_ADMIN`). |
 
-### 5.2 Hostile network in the simulation
+### 5.2 Hostile network in the simulation (done)
 
 - **Delays.** Most messages keep the 1–10 ms delay; a seeded share is delayed 200–2000 ms. Since every message draws its own delay, long delays also reorder messages across rounds and terms, not just within one round.
 - **Duplicates.** A duplicated request is handled by the receiver a second time, later, exactly as if it had been sent twice. This exercises the idempotence of `AppendEntriesHandler` (§4.3) and the vote rules on repeated `RequestVote`s.
 - **Responses arrive late, not never.** A response is lost only if the link is cut, or the sender restarted, as today. A late response from an earlier round or term must be ignored by the rules already in `RaftNode` (round counters, `requestTerm`, `matchIndex` only going up).
 - **Profiles.** The existing election and replication scenarios run under both the current network and the hostile one. All invariants (§3.5, §4.10) are still checked after every task.
 - **Mutations again.** Every mutation from milestones 2 and 3 is run again under the hostile network and must still be caught; the ReadIndex mutation above must now be caught by the simulation too.
+
+As built (step 1):
+
+- **`SimulatedCluster.Network`**: `CALM` (1–10 ms, as before) and `HOSTILE` (5% of messages 200–2000 ms, 5% of requests delivered twice). On a calm network no extra random numbers are drawn, so every milestone-2 and milestone-3 run replays exactly as before. A duplicate that cannot be delivered, or whose response is lost, just vanishes; only the original reports failures to the caller; the first response to arrive completes the call. `holdResponses(responder, caller)` / `releaseHeldResponses()` force a late response at an exact moment.
+- **Every scenario runs on both networks**: `ClusterElectionTest` 7 × 2 × 50 = 700 runs, `ClusterReplicationTest` 11 × 2 × 50 = 1100 runs. The hostile network found **no violated invariant** in existing code. It broke three scenario set-ups that depend on exact timing, not safety:
+  - *split vote* (needs every message to take exactly 5 ms) and *Figure 8* (needs one exact order of events): the set-up runs on a calm network, then the network under test takes over for the rest (the later election rounds; s3 overwriting the old-term entries);
+  - *leader crashes with uncommitted writes*: a request sent while the leader was cut off can arrive after the heal, so a "lost" write may reach a follower and be committed. That is correct (its client got "outcome unknown"), so on the hostile network the scenario checks only that every node ends with the same log and state, and that the acknowledged writes are there.
+- **New scenarios for the ReadIndex mutation** (§5.1): *late answer from before the read* (3 nodes: the leader's requests are blocked both ways, a follower's heartbeat answer from the old term is held and delivered after the read arrives) and *leader with a minority that still answers* (5 nodes, `{L, F}` vs the other three).
+
+**Mutation checks on both networks** (not committed; each run is the whole test class):
+
+| Mutation | Caught by (calm / hostile, of 50) |
+|---|---|
+| vote twice in a term (no "already voted" check, and no guard in `PersistentState`) | 182 of 700 fail, "Two leaders in term 1"; split vote 50/50 on both |
+| PreVote without the "recently heard a leader" check | partition 1 vs 2: 11 / 10 |
+| count replicas of old-term entries (no current-term rule) | Figure 8: 50 / 50, "Leader … lacks committed entry" |
+| follower keeps a conflicting entry (no truncate) | divergent suffix 50 / 50, Figure 8 50 / 50, leader crash 50 / 49; "Log Matching broken" or "Committed entry … changed" |
+| serve reads before the leader's NOOP commits | read on the next leader: 44 / 44 |
+| answer reads without a confirmation round | the three stale-read scenarios: 50 / 50 each |
+| **count answers to requests sent before the read** (the step-6 mutation) | **5-node minority leader: 50 / 50; late answer: 50 / 48**, "Read not linearizable" |
+
+The step-6 mutation is now caught by the simulation, as required. In milestone 2 the PreVote mutation also broke the "restarted old leader" scenario 50/50; since milestone 3 it no longer does, on either network. The restarted old leader now has an older log than the new leader (whose NOOP is of a newer term), so the election restriction refuses its PreVote even without the leader check. The partition scenario, where the lone node's log is as up to date as the others', still catches it.
 
 ### 5.3 Client histories and the checker
 

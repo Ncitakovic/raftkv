@@ -17,6 +17,9 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
+import io.github.ncitakovic.raftkv.raft.SimulatedCluster.Network;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -44,12 +47,15 @@ class ClusterReplicationTest {
         clusters.forEach(SimulatedCluster::close);
     }
 
-    static LongStream seeds() {
-        return LongStream.rangeClosed(1, 50);
+    /** Every scenario on a calm and on a hostile network (long delays, reordering, duplicates), 50 seeds each. */
+    static Stream<Arguments> runs() {
+        return Stream.of(Network.CALM, Network.HOSTILE)
+                .flatMap(network -> LongStream.rangeClosed(1, 50).mapToObj(seed -> Arguments.of(network, seed)));
     }
 
-    private SimulatedCluster cluster(long seed) {
+    private SimulatedCluster cluster(Network network, long seed) {
         SimulatedCluster cluster = new SimulatedCluster(dir, IDS, seed);
+        cluster.network(network);
         clusters.add(cluster);
         return cluster;
     }
@@ -58,10 +64,10 @@ class ClusterReplicationTest {
         return IDS.stream().filter(other -> !other.equals(id)).toList();
     }
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void acknowledgedWritesReachEveryNodeInTheSameOrder(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void acknowledgedWritesReachEveryNodeInTheSameOrder(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
 
         for (int i = 1; i <= 20; i++) {
@@ -82,11 +88,11 @@ class ClusterReplicationTest {
         }
     }
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void leaderThatStepsDownAfterAMajorityHasTheWriteLeavesItToTheNextLeader(long seed) {
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void leaderThatStepsDownAfterAMajorityHasTheWriteLeavesItToTheNextLeader(Network network, long seed) {
         // DESIGN §4.5: the client must hear "outcome unknown", and the write must survive.
-        SimulatedCluster cluster = cluster(seed);
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         cluster.write(IDS, put("warm", "up"), LIMIT_MS);
         String old = cluster.awaitStableLeader(LIMIT_MS);
@@ -117,10 +123,10 @@ class ClusterReplicationTest {
         }
     }
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void cutOffLeaderWithADivergentSuffixIsRepairedWhenItRejoins(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void cutOffLeaderWithADivergentSuffixIsRepairedWhenItRejoins(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         cluster.write(IDS, put("a", "1"), LIMIT_MS);
         String old = cluster.awaitStableLeader(LIMIT_MS);
@@ -157,10 +163,10 @@ class ClusterReplicationTest {
         }
     }
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void leaderInAMinorityCannotCommit(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void leaderInAMinorityCannotCommit(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         cluster.write(IDS, put("a", "1"), LIMIT_MS);
         String old = cluster.awaitStableLeader(LIMIT_MS);
@@ -176,10 +182,10 @@ class ClusterReplicationTest {
         assertTrue(cluster.stateMachine(old).get("b").isEmpty());
     }
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void crashedFollowerCatchesUpAndRebuildsItsStateAfterARestart(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void crashedFollowerCatchesUpAndRebuildsItsStateAfterARestart(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         String leader = cluster.awaitStableLeader(LIMIT_MS);
         String follower = others(leader).getFirst();
@@ -197,10 +203,10 @@ class ClusterReplicationTest {
         }
     }
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void leaderThatCrashesWithUncommittedWritesLosesOnlyThose(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void leaderThatCrashesWithUncommittedWritesLosesOnlyThose(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         cluster.write(IDS, put("a", "1"), LIMIT_MS);
         String old = cluster.awaitStableLeader(LIMIT_MS);
@@ -224,7 +230,12 @@ class ClusterReplicationTest {
         for (String id : IDS) {
             assertArrayEquals(bytes("1"), cluster.stateMachine(id).get("a").orElseThrow(), id);
             assertArrayEquals(bytes("2"), cluster.stateMachine(id).get("b").orElseThrow(), id);
-            assertTrue(cluster.stateMachine(id).get("lost0").isEmpty(), id);
+            if (network == Network.CALM) {
+                assertTrue(cluster.stateMachine(id).get("lost0").isEmpty(), id);
+            }
+            // On a hostile network a request sent while old was cut off can arrive after the heal, so
+            // a "lost" write may reach a follower and be committed: allowed, since its client got
+            // "outcome unknown". allAgree above already shows every node then has it.
         }
     }
 
@@ -234,10 +245,12 @@ class ClusterReplicationTest {
      * are then on a majority, but must not be committed. If s1 committed them by counting, s3 (whose
      * last entry has a newer term) could still win the next election and overwrite them.
      */
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void entriesOfAnEarlierTermAreNotCommittedByCountingReplicas(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void entriesOfAnEarlierTermAreNotCommittedByCountingReplicas(Network network, long seed) {
+        // Steps 1-3 force an exact order of events, so they run on a calm network; step 4, where s3
+        // must overwrite the old-term entries, runs on the network under test.
+        SimulatedCluster cluster = cluster(Network.CALM, seed);
         cluster.startAll();
         String s1 = cluster.awaitStableLeader(LIMIT_MS);
         long t = cluster.status(s1).term();
@@ -278,6 +291,7 @@ class ClusterReplicationTest {
 
         // 4. s3 returns. Its last entry (its NOOP, term > t) beats s2's, so it wins and overwrites
         //    s2's term-t entries; that is safe only because none of them was committed.
+        cluster.network(network);
         cluster.run(20); // s1's blocked requests in flight are lost before the links are healed
         cluster.healAll();
         cluster.start(s3);
@@ -317,10 +331,10 @@ class ClusterReplicationTest {
 
     // ---- reads (ReadIndex) ----
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void readOnTheNextLeaderSeesWritesAcknowledgedByThePreviousOne(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void readOnTheNextLeaderSeesWritesAcknowledgedByThePreviousOne(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         cluster.write(IDS, put("x", "1"), LIMIT_MS);
         cluster.write(IDS, put("x", "2"), LIMIT_MS);
@@ -345,10 +359,10 @@ class ClusterReplicationTest {
         assertArrayEquals(bytes("2"), read.join().orElseThrow());
     }
 
-    @ParameterizedTest(name = "seed {0}")
-    @MethodSource("seeds")
-    void deposedLeaderNeverAnswersAReadFromItsStaleState(long seed) {
-        SimulatedCluster cluster = cluster(seed);
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void deposedLeaderNeverAnswersAReadFromItsStaleState(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
         cluster.startAll();
         cluster.write(IDS, put("x", "1"), LIMIT_MS);
         String oldLeader = cluster.awaitStableLeader(LIMIT_MS);
@@ -368,6 +382,80 @@ class ClusterReplicationTest {
         cluster.runUntil("stale read failed", staleRead::isDone, LIMIT_MS);
         Throwable cause = assertThrows(CompletionException.class, staleRead::join).getCause();
         assertInstanceOf(NotLeaderException.class, cause);
+    }
+
+    /**
+     * A response from the leader's own term that arrives late must not confirm a read that came after
+     * the request was sent: by then a newer leader may have committed a write. Here the leader's
+     * requests are blocked (so the others elect a new leader and write x = 2), while a heartbeat answer
+     * from one follower, sent while it still followed the old leader, is held back and delivered only
+     * after the read arrives.
+     */
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void lateAnswerFromBeforeTheReadDoesNotConfirmIt(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
+        cluster.startAll();
+        cluster.write(IDS, put("x", "1"), LIMIT_MS);
+        String oldLeader = cluster.awaitStableLeader(LIMIT_MS);
+        List<String> rest = others(oldLeader);
+        String slow = rest.get(0);
+
+        cluster.holdResponses(slow, oldLeader);
+        cluster.runUntil("a heartbeat answer from " + slow + " is held", () -> cluster.heldResponseCount() > 0, LIMIT_MS);
+        // No new requests between the old leader and the others, either way; responses still flow.
+        for (String other : rest) {
+            cluster.blockRequests(oldLeader, other);
+            cluster.blockRequests(other, oldLeader);
+        }
+        cluster.write(rest, put("x", "2"), LIMIT_MS);
+
+        CompletableFuture<Optional<byte[]>> staleRead = cluster.read(oldLeader, "x");
+        cluster.run(20);
+        cluster.releaseHeldResponses(); // the old answer arrives after the read
+        cluster.run(1_000);
+        assertFalse(staleRead.isDone() && !staleRead.isCompletedExceptionally(),
+                "a read was confirmed by an answer to a request sent before it");
+
+        cluster.healAll();
+        cluster.runUntil("stale read failed", staleRead::isDone, LIMIT_MS);
+        assertInstanceOf(NotLeaderException.class, assertThrows(CompletionException.class, staleRead::join).getCause());
+    }
+
+    /**
+     * Five nodes, split {L, F} | {the other three}. L still hears from F in its own term, so it keeps
+     * getting fresh answers; but they are only 2 of 5. The other three elect a leader and overwrite x.
+     * L must not count its old answers from the three towards a majority for a new read.
+     */
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void leaderWithAMinorityThatStillAnswersCannotServeReads(Network network, long seed) {
+        List<String> five = List.of("a", "b", "c", "d", "e");
+        SimulatedCluster cluster = new SimulatedCluster(dir, five, seed);
+        clusters.add(cluster);
+        cluster.network(network);
+        cluster.startAll();
+        cluster.write(five, put("x", "1"), LIMIT_MS);
+        String oldLeader = cluster.awaitStableLeader(LIMIT_MS);
+        List<String> followers = five.stream().filter(id -> !id.equals(oldLeader)).toList();
+        String loyal = followers.get(0);
+        List<String> majority = followers.subList(1, followers.size());
+        for (String a : List.of(oldLeader, loyal)) {
+            for (String b : majority) {
+                cluster.disconnect(a, b);
+            }
+        }
+        cluster.write(majority, put("x", "2"), LIMIT_MS);
+
+        CompletableFuture<Optional<byte[]>> staleRead = cluster.read(oldLeader, "x");
+        cluster.run(1_000); // the old leader keeps exchanging AppendEntries with its loyal follower
+        assertFalse(staleRead.isDone() && !staleRead.isCompletedExceptionally(),
+                "a leader with 2 of 5 answered a read");
+
+        cluster.run(20);
+        cluster.healAll();
+        cluster.runUntil("stale read failed", staleRead::isDone, LIMIT_MS);
+        assertInstanceOf(NotLeaderException.class, assertThrows(CompletionException.class, staleRead::join).getCause());
     }
 
     private static Command put(String key, String value) {

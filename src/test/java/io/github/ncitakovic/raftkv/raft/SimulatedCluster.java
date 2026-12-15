@@ -42,6 +42,14 @@ import java.util.stream.Collectors;
  * whose old connection to a restarted node is still stuck while the restarted node's own new
  * connections work. Nodes never share objects: they only see each other's protobuf messages.
  *
+ * <p><b>Hostile network</b> ({@link Network#HOSTILE}, milestone 4). On top of that, a seeded share of
+ * messages (requests and responses alike) takes 200–2000 ms, longer than the election timeout, so
+ * messages are also reordered across rounds and terms; and a share of requests is delivered twice,
+ * the copy later, as if sent twice: the receiver handles both, and whichever response arrives first
+ * goes to the caller. There is no RPC deadline, unlike {@code GrpcRaftTransport}: Raft must be safe on
+ * a fully asynchronous network. {@link #holdResponses} keeps responses back until
+ * {@link #releaseHeldResponses}, to force a late response at an exact moment.
+ *
  * <p><b>Crash and restart.</b> {@link #crash} stops a node and drops it from the network. {@link #start}
  * after a crash creates a new {@link RaftNode} and {@link PersistentState} over the <i>same</i> data
  * directory, so the node remembers exactly what it had fsync'd: its term and vote.
@@ -85,6 +93,9 @@ final class SimulatedCluster implements AutoCloseable {
     private final Map<String, Integer> incarnations = new HashMap<>();
     private final Set<Set<String>> cutLinks = new HashSet<>();
     private final Set<List<String>> blockedRequests = new HashSet<>(); // [from, to]
+    private final Set<List<String>> heldResponseLinks = new HashSet<>(); // [responder, caller]
+    private final List<Runnable> heldResponses = new ArrayList<>();
+    private Network network = Network.CALM;
 
     private final TreeMap<Long, Set<String>> leadersByTerm = new TreeMap<>();
     private final Map<String, Long> highestTermSeen = new HashMap<>();
@@ -97,6 +108,25 @@ final class SimulatedCluster implements AutoCloseable {
     private final TreeMap<Long, Command> acknowledged = new TreeMap<>();
     private final List<Map.Entry<Long, Command>> newlyAcknowledged = new ArrayList<>();
     private final List<String> readViolations = new ArrayList<>();
+
+    /**
+     * How hostile the network is.
+     *
+     * @param longDelayChance share of messages delayed {@code longDelayMinMs}–{@code longDelayMaxMs}
+     * @param duplicateChance share of requests delivered a second time
+     */
+    record Network(String name, double longDelayChance, int longDelayMinMs, int longDelayMaxMs,
+            double duplicateChance) {
+        /** Every message takes 1–10 ms; nothing is duplicated. */
+        static final Network CALM = new Network("calm", 0, 0, 0, 0);
+        /** 5% of messages take 200–2000 ms; 5% of requests are delivered twice. */
+        static final Network HOSTILE = new Network("hostile", 0.05, 200, 2_000, 0.05);
+
+        @Override
+        public String toString() {
+            return name;
+        }
+    }
 
     private record Member(RaftNode node, PersistentState state, RaftLog raftLog, KvStateMachine stateMachine) {}
 
@@ -210,6 +240,32 @@ final class SimulatedCluster implements AutoCloseable {
     void healAll() {
         cutLinks.clear();
         blockedRequests.clear();
+    }
+
+    /** Sets how hostile the network is from now on; messages already in flight keep their delay. */
+    void network(Network network) {
+        this.network = network;
+    }
+
+    /**
+     * Responses from {@code responder} to {@code caller} are held back, as if very slow, until
+     * {@link #releaseHeldResponses}. Requests are not affected.
+     */
+    void holdResponses(String responder, String caller) {
+        heldResponseLinks.add(List.of(responder, caller));
+    }
+
+    /** Sends every held response on now (each with a normal delay), and stops holding. */
+    void releaseHeldResponses() {
+        heldResponseLinks.clear();
+        List<Runnable> release = List.copyOf(heldResponses);
+        heldResponses.clear();
+        release.forEach(Runnable::run);
+    }
+
+    /** Number of responses held back so far. */
+    int heldResponseCount() {
+        return heldResponses.size();
     }
 
     private boolean connected(String a, String b) {
@@ -521,7 +577,16 @@ final class SimulatedCluster implements AutoCloseable {
     // ---- simulated network ----
 
     private int delay() {
-        return fixedDelayMs != null ? fixedDelayMs : networkRandom.nextInt(MIN_DELAY_MS, MAX_DELAY_MS + 1);
+        int delay = fixedDelayMs != null ? fixedDelayMs : networkRandom.nextInt(MIN_DELAY_MS, MAX_DELAY_MS + 1);
+        // No extra draws on a calm network, so the runs of milestones 2 and 3 replay unchanged.
+        if (network.longDelayChance() > 0 && networkRandom.nextDouble() < network.longDelayChance()) {
+            delay = networkRandom.nextInt(network.longDelayMinMs(), network.longDelayMaxMs() + 1);
+        }
+        return delay;
+    }
+
+    private boolean duplicate() {
+        return network.duplicateChance() > 0 && networkRandom.nextDouble() < network.duplicateChance();
     }
 
     /**
@@ -531,25 +596,49 @@ final class SimulatedCluster implements AutoCloseable {
     private <R> CompletableFuture<R> deliver(String from, String to, Function<RaftNode, CompletableFuture<R>> call) {
         CompletableFuture<R> result = new CompletableFuture<>();
         int senderIncarnation = incarnations.get(from);
+        sendRequest(from, to, call, result, senderIncarnation, true);
+        if (duplicate()) {
+            sendRequest(from, to, call, result, senderIncarnation, false);
+        }
+        return result;
+    }
+
+    /**
+     * One copy of a request. Only the original reports failures to the caller; a duplicate that cannot
+     * be delivered, or whose response is lost, simply vanishes. The first response to arrive wins.
+     */
+    private <R> void sendRequest(String from, String to, Function<RaftNode, CompletableFuture<R>> call,
+            CompletableFuture<R> result, int senderIncarnation, boolean original) {
         scheduler.schedule(Duration.ofMillis(delay()), () -> {
             Member target = running.get(to);
             if (target == null || !connected(from, to) || blockedRequests.contains(List.of(from, to))) {
-                result.completeExceptionally(new IOException(to + " is unreachable from " + from));
+                if (original) {
+                    result.completeExceptionally(new IOException(to + " is unreachable from " + from));
+                }
                 return;
             }
-            call.apply(target.node()).whenComplete((response, error) ->
-                    scheduler.schedule(Duration.ofMillis(delay()), () -> {
-                        if (error != null) {
+            call.apply(target.node()).whenComplete((response, error) -> {
+                Runnable send = () -> scheduler.schedule(Duration.ofMillis(delay()), () -> {
+                    if (error != null) {
+                        if (original) {
                             result.completeExceptionally(error);
-                        } else if (!connected(from, to) || !running.containsKey(from)
-                                || incarnations.get(from) != senderIncarnation) {
-                            result.completeExceptionally(new IOException("response from " + to + " was lost"));
-                        } else {
-                            result.complete(response);
                         }
-                    }));
+                    } else if (!connected(from, to) || !running.containsKey(from)
+                            || incarnations.get(from) != senderIncarnation) {
+                        if (original) {
+                            result.completeExceptionally(new IOException("response from " + to + " was lost"));
+                        }
+                    } else {
+                        result.complete(response);
+                    }
+                });
+                if (heldResponseLinks.contains(List.of(to, from))) {
+                    heldResponses.add(send);
+                } else {
+                    send.run();
+                }
+            });
         });
-        return result;
     }
 
     private final class NodeTransport implements RaftTransport {
