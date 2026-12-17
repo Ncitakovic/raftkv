@@ -416,7 +416,7 @@ Goal: show that an acknowledged write is never lost and that **every history of 
 As built (step 1):
 
 - **`SimulatedCluster.Network`**: `CALM` (1–10 ms, as before) and `HOSTILE` (5% of messages 200–2000 ms, 5% of requests delivered twice). On a calm network no extra random numbers are drawn, so every milestone-2 and milestone-3 run replays exactly as before. A duplicate that cannot be delivered, or whose response is lost, just vanishes; only the original reports failures to the caller; the first response to arrive completes the call. `holdResponses(responder, caller)` / `releaseHeldResponses()` force a late response at an exact moment.
-- **Every scenario runs on both networks**: `ClusterElectionTest` 7 × 2 × 50 = 700 runs, `ClusterReplicationTest` 11 × 2 × 50 = 1100 runs. The hostile network found **no violated invariant** in existing code. It broke three scenario set-ups that depend on exact timing, not safety:
+- **Every scenario runs on both networks**: `ClusterElectionTest` 7 × 2 × 50 = 700 runs (8 × 2 × 50 = 800 since the follow-up below), `ClusterReplicationTest` 11 × 2 × 50 = 1100 runs. The hostile network found **no violated invariant** in existing code. It broke three scenario set-ups that depend on exact timing, not safety:
   - *split vote* (needs every message to take exactly 5 ms) and *Figure 8* (needs one exact order of events): the set-up runs on a calm network, then the network under test takes over for the rest (the later election rounds; s3 overwriting the old-term entries);
   - *leader crashes with uncommitted writes*: a request sent while the leader was cut off can arrive after the heal, so a "lost" write may reach a follower and be committed. That is correct (its client got "outcome unknown"), so on the hostile network the scenario checks only that every node ends with the same log and state, and that the acknowledged writes are there.
 - **New scenarios for the ReadIndex mutation** (§5.1): *late answer from before the read* (3 nodes: the leader's requests are blocked both ways, a follower's heartbeat answer from the old term is held and delivered after the read arrives) and *leader with a minority that still answers* (5 nodes, `{L, F}` vs the other three).
@@ -426,14 +426,21 @@ As built (step 1):
 | Mutation | Caught by (calm / hostile, of 50) |
 |---|---|
 | vote twice in a term (no "already voted" check, and no guard in `PersistentState`) | 182 of 700 fail, "Two leaders in term 1"; split vote 50/50 on both |
-| PreVote without the "recently heard a leader" check | partition 1 vs 2: 11 / 10 |
+| PreVote without the "recently heard a leader" check | partition 1 vs 2: 11 / 10; restarted follower with an up-to-date log (follow-up): **50 / 50** |
 | count replicas of old-term entries (no current-term rule) | Figure 8: 50 / 50, "Leader … lacks committed entry" |
 | follower keeps a conflicting entry (no truncate) | divergent suffix 50 / 50, Figure 8 50 / 50, leader crash 50 / 49; "Log Matching broken" or "Committed entry … changed" |
 | serve reads before the leader's NOOP commits | read on the next leader: 44 / 44 |
 | answer reads without a confirmation round | the three stale-read scenarios: 50 / 50 each |
 | **count answers to requests sent before the read** (the step-6 mutation) | **5-node minority leader: 50 / 50; late answer: 50 / 48**, "Read not linearizable" |
+| count read confirmations per response instead of per distinct peer (follow-up) | 5-node minority leader: **50 / 50** (F2 answers several heartbeats after the read) |
+| count votes per response instead of as a set of peers (follow-up) | not catchable: an **equivalent mutant**, see below |
 
 The step-6 mutation is now caught by the simulation, as required. In milestone 2 the PreVote mutation also broke the "restarted old leader" scenario 50/50; since milestone 3 it no longer does, on either network. The restarted old leader now has an older log than the new leader (whose NOOP is of a newer term), so the election restriction refuses its PreVote even without the leader check. The partition scenario, where the lone node's log is as up to date as the others', still catches it.
+
+Follow-up (on the step-2 branch, at the user's request):
+
+- **PreVote as the only protection.** A new scenario, *restarted follower with an up-to-date log*: a follower that holds the leader's whole log crashes, nothing is written while it is down, and after the restart the others' requests to it stay blocked (as in the old-leader scenario). Its last entry equals everyone's, so the log check would grant it a vote; only "I still hear a leader" refuses it. The PreVote mutation fails it **50 / 50 on both networks**; correct code passes all 100 runs.
+- **Duplicated responses are not modelled.** In the RPC model a `RaftTransport` call completes one future, and a gRPC unary call has at most one response, so a second response can never reach `RaftNode`. The real-world way to get two grants from one peer is two separate calls in one round (a retry), and `RaftNode` makes none: one RequestVote per peer per term (`becomeCandidate`, the only sender, raises the term first), one PreVote per peer per round (`preVoteRound`), no retry in `send`; the "retry at once" in `GrpcRaftTransport` only resets the connection back-off, and no gRPC retry policy is configured. So counting votes per response instead of as a `Set` of peers is an **equivalent mutant** today. A comment at the vote counting code says to add a test where the same peer grants twice if retries within a round are ever added. Read confirmations are different: a leader sends a peer many AppendEntries, so counting per response instead of per peer is caught (table above).
 
 ### 5.3 Client histories and the checker
 
@@ -442,6 +449,22 @@ The step-6 mutation is now caught by the simulation, as required. In milestone 2
 - **In the simulation.** Several concurrent clients follow the leader hint, retry, and time out, while random faults happen: crashes and restarts, partitions, long delays. The history of each run goes to the checker, on top of the per-step invariants.
 - **In Docker.** A test client over real gRPC does the same against the containers, recording times with a monotonic clock.
 
+As built (step 2), in test code, package `io.github.ncitakovic.raftkv.history`:
+
+- **`History`** (thread-safe). A client calls `invokeRead/invokeWrite/invokeDelete` *before* sending a request and `ok`, `read(call, value)`, `fail` or `unknown` *after* the response. Every event takes the next number of one sequence, and the checker orders operations by those numbers, not by clock readings: a return recorded before a call really happened before it, on one fake clock or across client threads. An operation never completed (the client gave up, the run ended) is **open**. The history refuses a write value used before, so every write is unique.
+- **Outcomes.** `fail` only when the operation certainly had no effect (`FAILED_PRECONDITION`, `INVALID_ARGUMENT`, a node not running). **"Outcome unknown" and timeouts are `unknown`: open, never failed.** An open write may take effect at any point after its call, or never: it has no return, so it never holds another operation back, and the search may finish without placing it. Treating it as failed would reject correct histories (a read that saw it); treating it as successful would force it to take effect. An open write that no read saw is dropped up front (placing it can only set a value nobody reads); open reads are dropped (they returned nothing).
+- **`LinearizabilityChecker`**: per key (linearizability is compositional, so each key is checked alone), a depth-first Wing–Gong search with Lowe/Knossos memoization: the next operation must have been called before every pending return; a read must return the current value; each (operations done, current value) configuration is explored once. On failure it reports the key, the longest valid order it found, and the operations that cannot follow it.
+- **Limits** (written here as asked): at most **100 operations per key** to search (failed operations and dropped open ones do not count; more is refused with an exception, so a longer run must use more keys), and at most **5,000,000 configurations per key**; past that the check throws instead of running for hours. A history that was not fully checked is never reported as linearizable.
+- **Tests** (33): hand-written linearizable and non-linearizable histories (a stale read after an acknowledged write; values going backwards between sequential reads; a read of a value never written; open writes that take effect, never take effect, take effect long after the client gave up, but not before their call and not twice; a failed write's value read; a violation reported for its own key only); the limits; and the time bound: 5 seeds of 20 keys × 100 operations by 5 clients, with open writes, linearizable by construction, plus the same with one certainly-stale read injected. Each is checked in well under a second (bound in the test: 10 s).
+- **First use in the simulation**, `ClusterHistoryTest` (2 × 50 runs): a writer and three readers, one per node, read through the client API's own store (`RaftKvStore`, via `SimulatedCluster.store`); the leader is cut off, the others elect a new one and acknowledge a newer write; reads go to every node again, including the old leader; then the partition heals. Every history is linearizable.
+
+**Mutation checks for the checker** (not committed):
+
+| Mutation in `RaftKvStore.read` | Result |
+|---|---|
+| Get served locally on any node, without ReadIndex | `ClusterHistoryTest` **100 / 100** fail, "NOT linearizable, key x" (often already a follower that has not applied the first write); also 1 server restart test |
+| Get served locally only on a node that believes it is leader (followers still refuse) | `ClusterHistoryTest` **100 / 100** (calm and hostile): the cut-off old leader returns `v0` after `v1` was acknowledged by the new leader |
+
 ### 5.4 Steps
 
 Each step is a branch `milestone-4/<step-name>` and a pull request.
@@ -449,7 +472,7 @@ Each step is a branch `milestone-4/<step-name>` and a pull request.
 | # | Branch | What | Main tests and checks |
 |---|---|---|---|
 | 1 | `sim-network` | Long delays, reordering, duplication in `SimulatedCluster`; the hostile profile for the existing scenarios; the 5-node and late-response scenarios (§5.1) | all invariants after every step; **every earlier mutation again; the ReadIndex mutation must fail in the simulation**; every bug found is fixed separately |
-| 2 | `linearizability-checker` | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
+| 2 | `linearizability-checker` (done) | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
 | 3 | `sim-histories` | Concurrent clients with retries and timeouts in the simulation, random faults; each run's history goes to the checker | e.g. 200 seeds in CI, more by hand (`-Dsim.seeds=…`); mutations: reads without confirmation and dropping the current-term rule must yield non-linearizable histories |
 | 4 | `chaos-client` | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
 | 5 | `docker-chaos` | Testcontainers, 3 nodes, a nemesis (kill, pause or disconnect the leader or a random minority), concurrent clients | every round: the history is linearizable, every acknowledged write is readable at the end, logs agree; **measured:** time from losing the leader to the first successful write, and the window without service |

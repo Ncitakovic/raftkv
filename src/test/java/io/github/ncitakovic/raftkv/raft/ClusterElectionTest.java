@@ -138,6 +138,37 @@ class ClusterElectionTest {
         assertEquals(newTerm, cluster.status(oldLeader).term());
     }
 
+    // (b'') PreVote is the only protection: the restarted node's log is as up to date as everyone's.
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void restartedFollowerWithAnUpToDateLogDoesNotDisruptTheLeader(Network network, long seed) {
+        SimulatedCluster cluster = cluster(network, seed);
+        cluster.startAll();
+        String leader = cluster.awaitStableLeader(ELECTION_LIMIT_MS);
+        long term = cluster.status(leader).term();
+        String follower = others(leader).getFirst();
+        // The follower holds the leader's whole log (its NOOP) before it goes down, and nothing is written
+        // while it is down. So after the restart its last entry is the same as everyone's, and the
+        // log check (Raft section 5.4.1) would grant it a vote: only "I still hear a leader" refuses it.
+        cluster.runUntil(follower + " has the leader's log",
+                () -> cluster.log(follower).lastIndex() == cluster.log(leader).lastIndex(), ELECTION_LIMIT_MS);
+        cluster.crash(follower);
+        others(follower).forEach(other -> cluster.blockRequests(other, follower));
+        cluster.start(follower);
+        assertEquals(cluster.log(leader).lastIndex(), cluster.log(follower).lastIndex());
+        assertEquals(cluster.log(leader).lastTerm(), cluster.log(follower).lastTerm());
+        cluster.run(2_000);
+
+        assertEquals(new RaftStatus(Role.LEADER, term, Optional.of(leader)), cluster.status(leader), cluster.describe());
+        assertEquals(term, cluster.highestLeaderTerm(), "no newer term");
+        assertEquals(new RaftStatus(Role.PRE_CANDIDATE, term, Optional.empty()), cluster.status(follower),
+                cluster.describe());
+
+        cluster.healAll();
+        assertEquals(leader, cluster.awaitStableLeader(ELECTION_LIMIT_MS));
+        assertEquals(term, cluster.status(follower).term());
+    }
+
     // (c)
     @ParameterizedTest(name = "{0} network, seed {1}")
     @MethodSource("runs")
