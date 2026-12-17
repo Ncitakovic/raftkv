@@ -99,6 +99,8 @@ final class SimulatedCluster implements AutoCloseable {
     private final Set<List<String>> heldResponseLinks = new HashSet<>(); // [responder, caller]
     private final List<Runnable> heldResponses = new ArrayList<>();
     private Network network = Network.CALM;
+    // Off only for mutation checks by hand (-Dsim.invariants=off): shows what client histories alone reveal.
+    private boolean invariantsOn = !"off".equals(System.getProperty("sim.invariants"));
 
     private final TreeMap<Long, Set<String>> leadersByTerm = new TreeMap<>();
     private final Map<String, Long> highestTermSeen = new HashMap<>();
@@ -147,8 +149,13 @@ final class SimulatedCluster implements AutoCloseable {
         for (String id : this.ids) {
             nodeRandoms.put(id, root.split());
         }
-        scheduler.afterEachTask(this::checkInvariants);
+        scheduler.afterEachTask(() -> {
+            if (invariantsOn) {
+                checkInvariants();
+            }
+        });
     }
+
 
     // ---- lifecycle ----
 
@@ -281,6 +288,11 @@ final class SimulatedCluster implements AutoCloseable {
         scheduler.advance(ms);
     }
 
+    /** Runs {@code task} on the cluster's clock after {@code ms}, like a client's timer. */
+    Cancellable schedule(long ms, Runnable task) {
+        return scheduler.schedule(Duration.ofMillis(ms), task);
+    }
+
     long now() {
         return scheduler.now();
     }
@@ -352,6 +364,10 @@ final class SimulatedCluster implements AutoCloseable {
 
     List<String> ids() {
         return ids;
+    }
+
+    boolean isRunning(String id) {
+        return running.containsKey(id);
     }
 
     List<String> runningIds() {

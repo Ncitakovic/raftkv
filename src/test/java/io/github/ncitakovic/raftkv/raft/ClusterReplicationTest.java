@@ -7,6 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.ncitakovic.raftkv.history.History;
+import io.github.ncitakovic.raftkv.history.History.Call;
+import io.github.ncitakovic.raftkv.history.LinearizabilityChecker;
+import io.github.ncitakovic.raftkv.history.LinearizabilityChecker.Result;
 import io.github.ncitakovic.raftkv.log.Command;
 import io.github.ncitakovic.raftkv.log.LogEntry;
 import java.nio.charset.StandardCharsets;
@@ -244,6 +248,12 @@ class ClusterReplicationTest {
      * Here the old leader s1 comes back in a later term and copies its old-term entries to s2: they
      * are then on a majority, but must not be committed. If s1 committed them by counting, s3 (whose
      * last entry has a newer term) could still win the next election and overwrite them.
+     *
+     * <p>A client history is recorded too and must be linearizable: the old writes (open: s1 crashed
+     * before answering), reads of {@code old5} on s1 while it leads with the old-term entries on a
+     * majority, and a final read after s3 took over. With correct code the reads on s1 are refused
+     * (its NOOP is not committed); the checker then has nothing to reject. It rejects the history only
+     * if s1 both counted old-term replicas and served reads before its NOOP committed (DESIGN 5.3).
      */
     @ParameterizedTest(name = "{0} network, seed {1}")
     @MethodSource("runs")
@@ -257,10 +267,19 @@ class ClusterReplicationTest {
         cluster.runUntil("everyone has the first NOOP", () -> IDS.stream().allMatch(id -> cluster.log(id).lastIndex() == 1),
                 LIMIT_MS);
 
-        // 1. s1 appends 70 entries of term t that nobody else receives, then crashes.
+        // 1. s1 appends 250 entries of term t that nobody else receives, then crashes. Their clients
+        //    get "outcome unknown". (250: s1 needs several batches before its NOOP reaches s2, see step 3.)
+        History history = new History(cluster::now);
         cluster.isolate(s1);
-        for (int i = 0; i < 70; i++) {
-            cluster.propose(s1, put("old" + i, "x"));
+        for (int i = 0; i < OLD_ENTRIES; i++) {
+            Call call = history.invokeWrite("writer", "old" + i, "x" + i);
+            cluster.propose(s1, put("old" + i, "x" + i)).whenComplete((applied, error) -> {
+                if (error == null) {
+                    history.ok(call);
+                } else {
+                    history.unknown(call);
+                }
+            });
         }
         cluster.runPending();
         cluster.run(20); // while it is cut off: its requests in flight are lost, not delivered after the heal
@@ -285,6 +304,21 @@ class ClusterReplicationTest {
         cluster.runUntil("s2 stores s1's first batch",
                 () -> cluster.log(s2).lastIndex() >= 1 + RaftNode.MAX_ENTRIES_PER_REQUEST, LIMIT_MS);
         assertEquals(t, cluster.log(s2).termAt(cluster.log(s2).lastIndex()), "the batch is all term t");
+        //    Meanwhile a client reads old5 on s1, again and again, until s2 holds three batches (all of
+        //    term t: s1's NOOP is the last entry of its log and has not been sent yet).
+        CompletableFuture<Optional<byte[]>> read = null;
+        Call readCall = null;
+        while (cluster.log(s2).lastIndex() < 1 + 3L * RaftNode.MAX_ENTRIES_PER_REQUEST) {
+            if (read == null) {
+                readCall = history.invokeRead("reader", "old5");
+                read = cluster.store(s1).read("old5");
+            }
+            cluster.run(1);
+            if (read.isDone()) {
+                record(history, readCall, read);
+                read = null;
+            }
+        }
         cluster.blockRequests(s1, s2);
         cluster.run(30);
         cluster.crash(s1);
@@ -294,6 +328,11 @@ class ClusterReplicationTest {
         cluster.network(network);
         cluster.run(20); // s1's blocked requests in flight are lost before the links are healed
         cluster.healAll();
+        // s2 restarts too: its commit index is volatile, so afterwards it lets a leader overwrite its
+        // entries even if s1 had (wrongly) told it they were committed. (Without the restart, s2 would
+        // refuse that and stop: a third protection, which does not survive a restart.)
+        cluster.crash(s2);
+        cluster.start(s2);
         cluster.start(s3);
         cluster.runUntil("s3 leads and has repaired s2",
                 () -> cluster.status(s3).role() == Role.LEADER
@@ -301,6 +340,18 @@ class ClusterReplicationTest {
                         && cluster.log(s2).termAt(2) == cluster.log(s3).termAt(2),
                 LIMIT_MS);
         assertEquals(Command.noop(), cluster.log(s2).entry(2).command());
+
+        // A final read of old5 through the leader, then the client history must be linearizable.
+        while (true) {
+            Call call = history.invokeRead("final", "old5");
+            CompletableFuture<Optional<byte[]>> result = cluster.store(cluster.awaitStableLeader(LIMIT_MS)).read("old5");
+            cluster.runUntil("final read", result::isDone, LIMIT_MS);
+            if (record(history, call, result)) {
+                break;
+            }
+        }
+        Result result = LinearizabilityChecker.check(history);
+        assertTrue(result.linearizable(), () -> "seed " + seed + ": " + result);
         // (Had s1 committed its term-t entries in step 3, the cluster invariants would already have failed in
         // step 4: s3 leads without them.)
         assertTrue(cluster.committed().values().stream().noneMatch(ClusterReplicationTest::isOld),
@@ -308,6 +359,26 @@ class ClusterReplicationTest {
     }
 
     // ---- helpers ----
+
+    private static final int OLD_ENTRIES = 250;
+
+    /**
+     * Records a finished read; true if it succeeded. Only a follower's refusal counts as failed; any
+     * other error (e.g. not ready) leaves it open. Either way a read that returned nothing constrains nothing.
+     */
+    private static boolean record(History history, Call call, CompletableFuture<Optional<byte[]>> read) {
+        try {
+            history.read(call, read.join().map(v -> new String(v, StandardCharsets.UTF_8)).orElse(null));
+            return true;
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof NotLeaderException) {
+                history.fail(call);
+            } else {
+                history.unknown(call);
+            }
+            return false;
+        }
+    }
 
     private static boolean isOld(LogEntry entry) {
         return entry.command().key().startsWith("old");

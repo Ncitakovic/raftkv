@@ -105,10 +105,10 @@ class ClusterHistoryTest {
                 history.ok(call);
                 return;
             }
-            if (error instanceof NotLeaderException || error instanceof IllegalStateException) {
-                history.fail(call); // nothing was appended
+            if (error instanceof NotLeaderException) {
+                history.fail(call); // FAILED_PRECONDITION from a follower: nothing was appended
             } else {
-                history.unknown(call); // e.g. OutcomeUnknownException after a step-down
+                history.unknown(call); // anything else a client sees as UNAVAILABLE: may have been appended
             }
         }
     }
@@ -122,8 +122,10 @@ class ClusterHistoryTest {
                 history.unknown(call);
             } else if (failure(result) == null) {
                 history.read(call, result.join().map(v -> new String(v, StandardCharsets.UTF_8)).orElse(null));
+            } else if (failure(result) instanceof NotLeaderException) {
+                history.fail(call); // FAILED_PRECONDITION
             } else {
-                history.fail(call); // a read changes nothing, so a failed one constrains nothing
+                history.unknown(call); // UNAVAILABLE of any kind; a read without a result constrains nothing
             }
         }
     }
