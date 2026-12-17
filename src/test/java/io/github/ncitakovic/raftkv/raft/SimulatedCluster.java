@@ -8,6 +8,8 @@ import io.github.ncitakovic.raftkv.log.Command;
 import io.github.ncitakovic.raftkv.log.LogEntry;
 import io.github.ncitakovic.raftkv.log.RaftLog;
 import io.github.ncitakovic.raftkv.store.KvStateMachine;
+import io.github.ncitakovic.raftkv.store.KvStore;
+import io.github.ncitakovic.raftkv.store.RaftKvStore;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
@@ -56,7 +58,8 @@ import java.util.stream.Collectors;
  *
  * <p><b>Clients.</b> {@link #propose} sends a command to one node, as a client would. Every write that
  * completes successfully is recorded as <i>acknowledged</i>.
- * {@link #read} reads through ReadIndex, as the client API does.
+ * {@link #read} reads through ReadIndex, as the client API does; {@link #store} gives the client API's
+ * own store, for tests that record a client history.
  *
  * <p><b>Invariants checked after every task</b> (every timer, RPC and response; Raft paper, Figure 3):
  *
@@ -435,6 +438,15 @@ final class SimulatedCluster implements AutoCloseable {
             }
             return stateMachine.get(key);
         });
+    }
+
+    /**
+     * The client-facing store on {@code id}, exactly as the gRPC service uses it ({@link RaftKvStore}).
+     * Its reads are not checked by the read invariant above, only by whatever checks the client's
+     * history; for writes use {@link #propose}, so they are recorded as acknowledged.
+     */
+    KvStore store(String id) {
+        return new RaftKvStore(node(id), stateMachine(id));
     }
 
     /** Writes acknowledged to a client so far, by index. */

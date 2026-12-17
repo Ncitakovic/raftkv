@@ -449,6 +449,22 @@ Follow-up (on the step-2 branch, at the user's request):
 - **In the simulation.** Several concurrent clients follow the leader hint, retry, and time out, while random faults happen: crashes and restarts, partitions, long delays. The history of each run goes to the checker, on top of the per-step invariants.
 - **In Docker.** A test client over real gRPC does the same against the containers, recording times with a monotonic clock.
 
+As built (step 2), in test code, package `io.github.ncitakovic.raftkv.history`:
+
+- **`History`** (thread-safe). A client calls `invokeRead/invokeWrite/invokeDelete` *before* sending a request and `ok`, `read(call, value)`, `fail` or `unknown` *after* the response. Every event takes the next number of one sequence, and the checker orders operations by those numbers, not by clock readings: a return recorded before a call really happened before it, on one fake clock or across client threads. An operation never completed (the client gave up, the run ended) is **open**. The history refuses a write value used before, so every write is unique.
+- **Outcomes.** `fail` only when the operation certainly had no effect (`FAILED_PRECONDITION`, `INVALID_ARGUMENT`, a node not running). **"Outcome unknown" and timeouts are `unknown`: open, never failed.** An open write may take effect at any point after its call, or never: it has no return, so it never holds another operation back, and the search may finish without placing it. Treating it as failed would reject correct histories (a read that saw it); treating it as successful would force it to take effect. An open write that no read saw is dropped up front (placing it can only set a value nobody reads); open reads are dropped (they returned nothing).
+- **`LinearizabilityChecker`**: per key (linearizability is compositional, so each key is checked alone), a depth-first Wing–Gong search with Lowe/Knossos memoization: the next operation must have been called before every pending return; a read must return the current value; each (operations done, current value) configuration is explored once. On failure it reports the key, the longest valid order it found, and the operations that cannot follow it.
+- **Limits** (written here as asked): at most **100 operations per key** to search (failed operations and dropped open ones do not count; more is refused with an exception, so a longer run must use more keys), and at most **5,000,000 configurations per key**; past that the check throws instead of running for hours. A history that was not fully checked is never reported as linearizable.
+- **Tests** (33): hand-written linearizable and non-linearizable histories (a stale read after an acknowledged write; values going backwards between sequential reads; a read of a value never written; open writes that take effect, never take effect, take effect long after the client gave up, but not before their call and not twice; a failed write's value read; a violation reported for its own key only); the limits; and the time bound: 5 seeds of 20 keys × 100 operations by 5 clients, with open writes, linearizable by construction, plus the same with one certainly-stale read injected. Each is checked in well under a second (bound in the test: 10 s).
+- **First use in the simulation**, `ClusterHistoryTest` (2 × 50 runs): a writer and three readers, one per node, read through the client API's own store (`RaftKvStore`, via `SimulatedCluster.store`); the leader is cut off, the others elect a new one and acknowledge a newer write; reads go to every node again, including the old leader; then the partition heals. Every history is linearizable.
+
+**Mutation checks for the checker** (not committed):
+
+| Mutation in `RaftKvStore.read` | Result |
+|---|---|
+| Get served locally on any node, without ReadIndex | `ClusterHistoryTest` **100 / 100** fail, "NOT linearizable, key x" (often already a follower that has not applied the first write); also 1 server restart test |
+| Get served locally only on a node that believes it is leader (followers still refuse) | `ClusterHistoryTest` **100 / 100** (calm and hostile): the cut-off old leader returns `v0` after `v1` was acknowledged by the new leader |
+
 ### 5.4 Steps
 
 Each step is a branch `milestone-4/<step-name>` and a pull request.
@@ -456,7 +472,7 @@ Each step is a branch `milestone-4/<step-name>` and a pull request.
 | # | Branch | What | Main tests and checks |
 |---|---|---|---|
 | 1 | `sim-network` | Long delays, reordering, duplication in `SimulatedCluster`; the hostile profile for the existing scenarios; the 5-node and late-response scenarios (§5.1) | all invariants after every step; **every earlier mutation again; the ReadIndex mutation must fail in the simulation**; every bug found is fixed separately |
-| 2 | `linearizability-checker` | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
+| 2 | `linearizability-checker` (done) | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
 | 3 | `sim-histories` | Concurrent clients with retries and timeouts in the simulation, random faults; each run's history goes to the checker | e.g. 200 seeds in CI, more by hand (`-Dsim.seeds=…`); mutations: reads without confirmation and dropping the current-term rule must yield non-linearizable histories |
 | 4 | `chaos-client` | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
 | 5 | `docker-chaos` | Testcontainers, 3 nodes, a nemesis (kill, pause or disconnect the leader or a random minority), concurrent clients | every round: the history is linearizable, every acknowledged write is readable at the end, logs agree; **measured:** time from losing the leader to the first successful write, and the window without service |
