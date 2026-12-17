@@ -416,7 +416,7 @@ Goal: show that an acknowledged write is never lost and that **every history of 
 As built (step 1):
 
 - **`SimulatedCluster.Network`**: `CALM` (1–10 ms, as before) and `HOSTILE` (5% of messages 200–2000 ms, 5% of requests delivered twice). On a calm network no extra random numbers are drawn, so every milestone-2 and milestone-3 run replays exactly as before. A duplicate that cannot be delivered, or whose response is lost, just vanishes; only the original reports failures to the caller; the first response to arrive completes the call. `holdResponses(responder, caller)` / `releaseHeldResponses()` force a late response at an exact moment.
-- **Every scenario runs on both networks**: `ClusterElectionTest` 7 × 2 × 50 = 700 runs, `ClusterReplicationTest` 11 × 2 × 50 = 1100 runs. The hostile network found **no violated invariant** in existing code. It broke three scenario set-ups that depend on exact timing, not safety:
+- **Every scenario runs on both networks**: `ClusterElectionTest` 7 × 2 × 50 = 700 runs (8 × 2 × 50 = 800 since the follow-up below), `ClusterReplicationTest` 11 × 2 × 50 = 1100 runs. The hostile network found **no violated invariant** in existing code. It broke three scenario set-ups that depend on exact timing, not safety:
   - *split vote* (needs every message to take exactly 5 ms) and *Figure 8* (needs one exact order of events): the set-up runs on a calm network, then the network under test takes over for the rest (the later election rounds; s3 overwriting the old-term entries);
   - *leader crashes with uncommitted writes*: a request sent while the leader was cut off can arrive after the heal, so a "lost" write may reach a follower and be committed. That is correct (its client got "outcome unknown"), so on the hostile network the scenario checks only that every node ends with the same log and state, and that the acknowledged writes are there.
 - **New scenarios for the ReadIndex mutation** (§5.1): *late answer from before the read* (3 nodes: the leader's requests are blocked both ways, a follower's heartbeat answer from the old term is held and delivered after the read arrives) and *leader with a minority that still answers* (5 nodes, `{L, F}` vs the other three).
@@ -426,14 +426,21 @@ As built (step 1):
 | Mutation | Caught by (calm / hostile, of 50) |
 |---|---|
 | vote twice in a term (no "already voted" check, and no guard in `PersistentState`) | 182 of 700 fail, "Two leaders in term 1"; split vote 50/50 on both |
-| PreVote without the "recently heard a leader" check | partition 1 vs 2: 11 / 10 |
+| PreVote without the "recently heard a leader" check | partition 1 vs 2: 11 / 10; restarted follower with an up-to-date log (follow-up): **50 / 50** |
 | count replicas of old-term entries (no current-term rule) | Figure 8: 50 / 50, "Leader … lacks committed entry" |
 | follower keeps a conflicting entry (no truncate) | divergent suffix 50 / 50, Figure 8 50 / 50, leader crash 50 / 49; "Log Matching broken" or "Committed entry … changed" |
 | serve reads before the leader's NOOP commits | read on the next leader: 44 / 44 |
 | answer reads without a confirmation round | the three stale-read scenarios: 50 / 50 each |
 | **count answers to requests sent before the read** (the step-6 mutation) | **5-node minority leader: 50 / 50; late answer: 50 / 48**, "Read not linearizable" |
+| count read confirmations per response instead of per distinct peer (follow-up) | 5-node minority leader: **50 / 50** (F2 answers several heartbeats after the read) |
+| count votes per response instead of as a set of peers (follow-up) | not catchable: an **equivalent mutant**, see below |
 
 The step-6 mutation is now caught by the simulation, as required. In milestone 2 the PreVote mutation also broke the "restarted old leader" scenario 50/50; since milestone 3 it no longer does, on either network. The restarted old leader now has an older log than the new leader (whose NOOP is of a newer term), so the election restriction refuses its PreVote even without the leader check. The partition scenario, where the lone node's log is as up to date as the others', still catches it.
+
+Follow-up (on the step-2 branch, at the user's request):
+
+- **PreVote as the only protection.** A new scenario, *restarted follower with an up-to-date log*: a follower that holds the leader's whole log crashes, nothing is written while it is down, and after the restart the others' requests to it stay blocked (as in the old-leader scenario). Its last entry equals everyone's, so the log check would grant it a vote; only "I still hear a leader" refuses it. The PreVote mutation fails it **50 / 50 on both networks**; correct code passes all 100 runs.
+- **Duplicated responses are not modelled.** In the RPC model a `RaftTransport` call completes one future, and a gRPC unary call has at most one response, so a second response can never reach `RaftNode`. The real-world way to get two grants from one peer is two separate calls in one round (a retry), and `RaftNode` makes none: one RequestVote per peer per term (`becomeCandidate`, the only sender, raises the term first), one PreVote per peer per round (`preVoteRound`), no retry in `send`; the "retry at once" in `GrpcRaftTransport` only resets the connection back-off, and no gRPC retry policy is configured. So counting votes per response instead of as a `Set` of peers is an **equivalent mutant** today. A comment at the vote counting code says to add a test where the same peer grants twice if retries within a round are ever added. Read confirmations are different: a leader sends a peer many AppendEntries, so counting per response instead of per peer is caught (table above).
 
 ### 5.3 Client histories and the checker
 

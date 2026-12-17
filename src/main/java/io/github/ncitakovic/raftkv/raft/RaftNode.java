@@ -740,6 +740,9 @@ public final class RaftNode {
         if (role != Role.CANDIDATE || state.currentTerm() != electionTerm || !response.getVoteGranted()) {
             return;
         }
+        // Counted as a Set of peers. Each peer gets one RequestVote per term and a call has at most one
+        // response, so a counter would behave the same today; if RequestVote retries are ever added
+        // within a round, add a test where the same peer grants twice.
         votesReceived.add(peer);
         if (votesReceived.size() >= majority) {
             becomeLeader();
@@ -759,6 +762,7 @@ public final class RaftNode {
         if (role != Role.PRE_CANDIDATE || round != preVoteRound || !response.getVoteGranted()) {
             return;
         }
+        // Counted as a Set of peers, like real votes (see onVoteResponse): one PreVote per peer per round.
         votesReceived.add(peer);
         if (votesReceived.size() >= majority) {
             try {
