@@ -122,7 +122,7 @@ grpcurl -plaintext -d '{"key":"x"}' localhost:50061 raftkv.v1.KeyValue/Get
 
 ### Chaos tests (Docker)
 
-`./mvnw verify -Pchaos` also starts a 3-node cluster in Docker containers (Testcontainers; Docker must be running) and, round by round, kills, pauses or cuts off the leader or a random node while concurrent clients write and read. Every round's client history must be linearizable, every acknowledged write must still be readable, and the nodes' Raft logs must end up identical. It prints how long writes were unavailable after each fault (0.4–0.8 s after a leader is killed; about 2.1 s, the client deadline, when it is paused or cut off). Details: [DESIGN §5.3](docs/DESIGN.md).
+`./mvnw verify -Pchaos` also starts a 3-node cluster in Docker containers (Testcontainers; Docker must be running) and, round by round, kills, pauses or cuts off the leader or a random node while concurrent clients write and read. Every round's client history must be linearizable, every acknowledged write must still be readable, and the nodes' Raft logs must end up identical. It prints how long writes were unavailable after each fault (0.3–1.1 s after a leader is killed; about 2.1 s, the client deadline, when it is paused or cut off). Details: [DESIGN §5.3](docs/DESIGN.md).
 
 CI runs the suite once on every push and pull request (job `chaos`). For a longer run: Actions → CI → Run workflow, with `runs` set to how many times in a row.
 

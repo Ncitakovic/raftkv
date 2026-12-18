@@ -511,7 +511,7 @@ As built (step 4), `ChaosClient` in test code (package `io.github.ncitakovic.raf
 
 As built (step 5), `DockerChaosIT` with `DockerCluster` (Testcontainers), run by `./mvnw verify -Pchaos` (failsafe, after `package`; plain `./mvnw verify` compiles it but does not run it):
 
-- **Cluster.** 3 containers built from `target/raftkv.jar` on a plain JRE image (a test run does not rebuild the project inside Docker; CI still builds the production `Dockerfile` separately). Each container is on two networks: the default bridge, where its client port is published on a fixed host port (picked free at start, so a killed and restarted container keeps it), and a separate Raft network shared by the three nodes, under the alias its peers use (`raftkv-a`, ...); taking a node off that network cuts it off from its peers only.
+- **Cluster.** 3 containers built from `target/raftkv.jar` on a plain JRE image (a test run does not rebuild the project inside Docker; CI still builds the production `Dockerfile` separately). Each container is on two networks: the default bridge, where its client port is published on a fixed host port (picked free at start, so a killed and restarted container keeps it), and a separate, **internal** Raft network shared by the three nodes, under the alias its peers use (`raftkv-a`, ...); taking a node off that network cuts it off from its peers only (why internal: step 6 below).
 - **Faults**, one per round, each against the leader or against a random node: `docker kill` + start (same container, same data), `docker pause` / `unpause`, and taking the node off the Raft network / putting it back (cut off from its peers, still reachable by clients). 6 rounds, about 100 s.
 - **A round:** 4 clients that follow the leader write and read 24 fresh keys (half reads, half puts; no deletes, so that a key read as absent at the end means no write to it was acknowledged); **one pinned reader per node** reads only from that node, whatever it answers; after 3 s the fault, for 5 s; heal; 5 s more; then a final read of every key through the leader.
 - **Checked every round:** the history is linearizable; every acknowledged write is still readable (the final value of its key is that write or one that may have come after it; with no deletes, "absent" is allowed only for keys with no acknowledged write); at least 20 acknowledged writes; and once the cluster is quiet, the three `raft-log` files (copied out of the containers and read with `RaftLog`) are identical.
@@ -556,21 +556,30 @@ Each step is a branch `milestone-4/<step-name>` and a pull request.
 As built (step 6):
 
 - **CI job `chaos`** (`.github/workflows/ci.yml`), next to `build`: `./mvnw -B verify -Pchaos` with the unit tests skipped (they run in `build`). It runs once on every push and pull request; a manual run (`workflow_dispatch`) takes `runs`, how many times in a row, and stops at the first failure. The failsafe reports of a failed run are kept as the artifact `chaos-reports`.
+- **Testcontainers 1.21.3 → 1.21.4.** The first CI run could not reach Docker: 1.21.3 asks for API version 1.32, and the runner's Docker Engine 29 accepts 1.40 and newer.
+- **A third lesson: the cut was sometimes a full isolation.** On CI a cut-off leader cost only 0.3 s of writes, against 2.1 s locally. There is no check-quorum, so a cut-off leader does not step down; the clients must have been failing fast. Two checks were added to every round, and the second one found the cause:
+  1. *A fault on the leader took effect*: before healing, a different node must lead.
+  2. *A node cut off from its peers still answers clients*: the gRPC health check, which involves no Raft. It failed in some local runs (both DISCONNECT rounds of a run together): `DEADLINE_EXCEEDED` on a `READY` connection.
+
+  The cause: Docker (28 locally, 29 on CI) chooses a container's default gateway among its networks partly by how their names sort, and publishes the client port through that network. Testcontainers names the Raft network with a random UUID; when it sorted before `bridge`, the client port went through the Raft network, so a cut-off node lost its clients too. A manual check confirmed it (a network named `0…` takes the default route and the connection drops on disconnect; `z…` does not). The Raft network is now **internal**, which never provides a gateway, whatever its name. With an internal network the health check passed in every run below.
+
+  So the step-5 runs and the first local series of this step were partly weaker than intended: in some runs the DISCONNECT rounds isolated the node from everyone, a test of a crash-like fault rather than of a stale leader that clients can still reach. The mutation checks and the series below were repeated with the fix.
 - **N runs in a row, no failure.** N = 10, on both machines:
-  - locally (Windows laptop, Docker Desktop 28): **10 / 10 runs, 60 / 60 rounds**, about 103 s each;
+  - locally (Windows laptop, Docker Desktop 28), with the internal Raft network and both new checks: **10 / 10 runs, 60 / 60 rounds**, 102–105 s each (a first series, before the fix, had also passed 10 / 10);
   - on CI (GitHub `ubuntu-latest`): run on the step-6 branch, result added before the merge.
+- **Mutation checks again** with the final test: Get served locally only on a node that believes it leads fails **2 of 6** rounds, "NOT linearizable" (the paused leader and the cut-off leader; in that run the random-node rounds hit followers).
 - **Measurements over the 10 local runs** (60 rounds; "the leader" includes random-node rounds that hit the leader):
 
   | Fault | Rounds | No acknowledged write across the fault | Docker call | Longest stretch in the round |
   |---|---|---|---|---|
-  | kill the leader | 11 | 0.58–0.92 s (median 0.70) | 0.53–0.77 s | 0.41–0.80 s |
-  | pause the leader | 15 | 2.07–2.19 s (median 2.13) | 0.03–0.06 s | 2.05–2.19 s |
-  | cut the leader off | 14 | 2.06–2.34 s (median 2.19) | 0.14–0.39 s | 2.06–2.25 s |
-  | kill a follower | 9 | 0.60–0.76 s, all of it the Docker call | 0.57–0.72 s | 0.11–0.16 s |
-  | pause a follower | 5 | 0.06–0.16 s | 0.03–0.05 s | 0.11–0.13 s |
-  | cut a follower off | 6 | 0.19–0.39 s, mostly the Docker call | 0.16–0.34 s | 0.11–0.17 s |
+  | kill the leader | 11 | 0.56–1.05 s (median 0.65) | 0.49–0.64 s | 0.33–1.05 s |
+  | pause the leader | 15 | 2.07–2.22 s (median 2.12) | 0.02–0.04 s | 2.07–2.22 s |
+  | cut the leader off | 14 | 2.07–2.23 s (median 2.10) | 0.12–0.17 s | 2.07–2.23 s |
+  | kill a follower | 9 | 0.44–0.66 s, all of it the Docker call | 0.42–0.60 s | 0.11–0.15 s |
+  | pause a follower | 5 | 0.05–0.13 s | 0.03–0.05 s | 0.10–0.14 s |
+  | cut a follower off | 6 | 0.14–0.24 s, mostly the Docker call | 0.13–0.18 s | 0.10–0.12 s |
 
-  So: a killed leader costs **0.4–0.8 s** of writes (election plus a hop to the new leader); a paused or cut-off leader **about 2.1 s**, which is the client's 2 s deadline; a fault on a follower costs nothing visible (the longest stretch stays at the 0.1 s of normal operation).
+  So: a killed leader costs **0.3–1.1 s** of writes (election plus a hop to the new leader); a paused or cut-off leader **about 2.1 s**, which is the client's 2 s deadline; a fault on a follower costs nothing visible (the longest stretch stays at the 0.1 s of normal operation).
 - **The milestone in Serbian**: `docs/milestone-4-explained.sr.md` (what it does, a code map, three flows step by step, the key rules with file:line, what the tests prove and do not prove, limits, interview questions, what to check yourself). Its hand-run mutation (count read answers to requests sent before the read, `RaftNode.java:263` `> 0`) was re-checked: the 5-node minority-leader scenario fails 100 / 100.
 
 **Stop and ask** (on top of the milestone-3 rules): the ReadIndex mutation does not fail in the simulation; the hostile network finds a violated invariant in existing code (the cause and a proposed fix come first, before the rules in `RaftNode` or the handlers change; obvious small slips excepted); the checker calls a history from the real cluster non-linearizable; a Docker chaos test is flaky; anything changes what clients see.

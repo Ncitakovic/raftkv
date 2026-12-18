@@ -12,6 +12,8 @@ import io.github.ncitakovic.raftkv.log.RaftLog;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.StatusRuntimeException;
+import io.grpc.health.v1.HealthCheckRequest;
+import io.grpc.health.v1.HealthGrpc;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.ServerSocket;
@@ -52,7 +54,17 @@ final class DockerCluster implements AutoCloseable {
     static final String DATA_DIR = "/data";
 
     private final List<String> ids;
-    private final Network raftNetwork = Network.newNetwork();
+    /**
+     * The nodes' network for Raft traffic. <b>Internal</b>, so it never becomes a container's default
+     * gateway: otherwise Docker (28 and 29) may pick it over the default bridge, depending on how the
+     * networks' names sort (Testcontainers names it with a random UUID), and route the published
+     * client port through it; cutting a node off from its peers would then cut its clients off too,
+     * and a stale leader could not show itself to them. {@code DockerChaosIT} checks that a node cut
+     * off from its peers still answers clients.
+     */
+    private final Network raftNetwork = Network.builder()
+            .createNetworkCmdModifier(cmd -> cmd.withInternal(true))
+            .build();
     private final Map<String, Node> nodes = new LinkedHashMap<>();
     private final DockerClient docker = DockerClientFactory.instance().client();
 
@@ -123,6 +135,20 @@ final class DockerCluster implements AutoCloseable {
         Map<String, ManagedChannel> channels = new LinkedHashMap<>();
         nodes.forEach((id, n) -> channels.put(id, n.channel()));
         return channels;
+    }
+
+    /**
+     * Whether a client can reach the node: it answers the gRPC health check, which involves no Raft.
+     * A node cut off from its peers must still pass; a killed or paused one cannot.
+     */
+    boolean reachableByClients(String id) {
+        try {
+            HealthGrpc.newBlockingStub(channels().get(id)).withDeadlineAfter(1, TimeUnit.SECONDS)
+                    .check(HealthCheckRequest.getDefaultInstance());
+            return true;
+        } catch (StatusRuntimeException e) {
+            return false;
+        }
     }
 
     /**

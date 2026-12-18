@@ -47,7 +47,7 @@ Proizvodni kod se u milestone-u 4 menja samo u komentarima. Novi delovi su u tes
 | `test:raft/ClusterHistoryTest` | Prvi test sa istorijom: pisac i tri čitača oko odsečenog leader-a (2 × 50 pokretanja) | — |
 | `test:raft/ClusterWorkloadTest` | 4 klijenta, 8 ključeva, 6 s simuliranog vremena, nemesis (pad, restart, izolacija leader-a, particija, lečenje), 200 seed-ova. Statistika istorije i granica „vacuous history“ (najmanje 50 uspešnih operacija). | — |
 | `test:chaos/ChaosClient` | Test klijent preko pravog gRPC-a. Prati `raftkv-leader-id`, ponavlja pokušaje i zapisuje svaki pokušaj u istoriju. `pinned(...)` pravi klijenta koji uvek ostaje na jednom čvoru. | Docker test |
-| `test:chaos/DockerCluster` | Testcontainers: 3 kontejnera iz `target/raftkv.jar`. Klijenti ih vide preko bridge mreže, a čvorovi međusobno pričaju preko posebne Raft mreže. Ima kill/restart, pause/unpause, disconnect/reconnect i čitanje `raft-log` fajlova iz kontejnera. | `DockerChaosIT` |
+| `test:chaos/DockerCluster` | Testcontainers: 3 kontejnera iz `target/raftkv.jar`. Klijenti ih vide preko bridge mreže, a čvorovi međusobno pričaju preko posebne, **interne** Raft mreže. Ima kill/restart, pause/unpause, disconnect/reconnect i čitanje `raft-log` fajlova iz kontejnera. | `DockerChaosIT` |
 | `test:chaos/DockerChaosIT` | 6 rundi: {kill, pause, odsecanje} × {leader, nasumičan čvor}. Pokreće se sa `./mvnw verify -Pchaos` i u CI job-u `chaos`. | — |
 
 Izmene u `src/main`:
@@ -94,12 +94,13 @@ Stvaran primer iz Docker runde DISCONNECT-LEADER sa mutacijom „Get se služi l
 `DockerChaosIT`, runda DISCONNECT-LEADER (`test:chaos/DockerChaosIT.java`):
 
 1. Pokrenu se 4 klijenta koji prate leader-a, plus po jedan **vezan čitač** za svaki čvor (linije 133–139). Vezan čitač uvek pita samo svoj čvor.
-2. Posle 3 s test pita sve čvorove ko je leader (`DockerCluster.leader()`), pa ga skine sa Raft mreže (`DockerCluster.java:169`). Klijenti ga i dalje vide preko bridge mreže.
+2. Posle 3 s test pita sve čvorove ko je leader (`DockerCluster.leader()`), pa ga skine sa Raft mreže (`DockerCluster.disconnect`). Klijenti ga i dalje vide preko bridge mreže, a test to i proverava gRPC health check-om. Raft mreža je interna da bi to uvek važilo (odeljak 5).
 3. Ostala dva čvora ne čuju heartbeat-ove. Posle isteka izbora (150–300 ms) izaberu novog leader-a, koji upiše NOOP.
 4. Klijenti koji prate leader-a čekaju na starom leader-u do svog roka od 2 s. Upis ili čitanje na odsečenom leader-u ne može da dobije većinu, pa ishod ostaje **otvoren**. Zatim pređu na sledeći čvor, dobiju `FAILED_PRECONDITION` sa imenom novog leader-a i nastave tamo. Zato je prozor bez potvrđenog upisa oko 2,1 s.
 5. Vezan čitač starog leader-a i dalje šalje `Get` njemu. Sa ispravnim kodom ReadIndex ne dobija potvrdu većine, pa čitač dobija samo istek roka (otvoreno, bezopasno). Sa mutacijom vratio bi staru vrednost, i checker bi to uhvatio.
 6. Posle 5 s čvor se vrati na mrežu. Vidi veći term i postaje follower. Svoj nepotvrđeni kraj loga obriše i uzme log novog leader-a.
-7. Posle još 5 s test završava. Proverava četiri stvari:
+7. Pre lečenja test proveri da je kvar zaista delovao: vođstvo je preuzeo drugi čvor.
+8. Posle još 5 s test završava. Proverava četiri stvari:
    - checker na celoj istoriji;
    - da se svaki potvrđen upis i dalje čita (`assertAcknowledgedWritesReadable`, linija 240);
    - da ima bar 20 potvrđenih upisa;
@@ -120,6 +121,7 @@ Stvaran primer iz Docker runde DISCONNECT-LEADER sa mutacijom „Get se služi l
 Dodatno, u testovima:
 - **Statistika istorije.** Run sa manje od 50 uspešnih operacija pada sa „vacuous history“ (`test:raft/ClusterWorkloadTest.java:130`). Run u kome skoro ništa nije uspelo ne dokazuje ništa.
 - **Nova particija zamenjuje staru** (`test:raft/ClusterWorkloadTest.java:350`, `361`). Inače se particije gomilaju i klaster dugo nema većinu.
+- **Test proverava i sam kvar:** posle kvara na leader-u vodi drugi čvor, a odsečen čvor i dalje odgovara klijentima (`test:chaos/DockerChaosIT.java`, pre `heal`).
 - **Kvar se meri od početka Docker poziva** (`test:chaos/DockerChaosIT.java:291`). Docker poziv traje do 0,7 s, a novi izbori za to vreme već počinju.
 
 ---
@@ -148,12 +150,18 @@ Dodatno, u testovima:
   | Bez pravila tekućeg terma (M2) | samo invarijante (50/50); istorije 0/200 | — |
   | M2 + čitanje pre NOOP-a | checker 100/100 | — |
   | Get lokalno na svakom čvoru | `ClusterHistoryTest` 100/100 | 1 od 6 rundi |
-  | Get lokalno samo na čvoru koji misli da je leader | 100/100 | 3 od 6 rundi (odsečen i pauziran leader) |
+  | Get lokalno samo na čvoru koji misli da je leader | 100/100 | 2–3 od 6 rundi (odsečen i pauziran leader) |
 
 - **Merenja u Docker-u** (laptop):
-  - ubijen leader: 0,4–0,8 s bez potvrđenog upisa;
+  - ubijen leader: 0,3–1,1 s bez potvrđenog upisa;
   - pauziran ili odsečen leader: oko 2,1 s, a to određuje klijentov rok od 2 s;
   - kvar na follower-u: ništa vidljivo.
+
+**Lekcija iz koraka 6: test koji prolazi, ali proverava manje nego što misliš.**
+- Na CI-ju je odsecanje leader-a koštalo samo 0,3 s upisa, a lokalno 2,1 s. Leader ne odstupa sam kad izgubi većinu (nema check-quorum), pa su klijenti morali da dobijaju greške odmah.
+- Uzrok: Docker bira „gateway“ mrežu kontejnera delom po abecednom redu imena mreža i kroz nju objavljuje klijentski port. Testcontainers mreži daje nasumično (UUID) ime. Kad bi to ime došlo pre `bridge`, odsecanje od Raft mreže je odsecalo čvor i od klijenata, pa zastareo leader nije mogao da im se pokaže.
+- Rešenje: Raft mreža je sada **interna** (nikad nije gateway). Dodate su i dve provere u svaku rundu: kvar na leader-u mora da dovede novog leader-a, a odsečen čvor mora da odgovara na health check.
+- Mutacije i serije su ponovljene posle ispravke.
 
 **NE dokazuju:**
 - **Formalnu ispravnost.** Testira se mnogo slučajnih redosleda, ali ne svi (nije TLA+ ni model checking).
@@ -197,7 +205,7 @@ Dodatno, u testovima:
    Linearizabilnost je kompoziciona: istorija je linearizabilna akko je svaki objekat (ključ) linearizabilan. Pretraga je eksponencijalna u broju istovremenih operacija, pa manji problemi po ključu prolaze za milisekunde. Uz to limiti: 100 operacija i 5 miliona konfiguracija po ključu. Ako se pretraga ne završi, test pada umesto da kaže „ispravno“.
 
 4. **Kako znaš da tvoji testovi stvarno nešto hvataju?**
-   Mutacije. Namerno pokvarim pravilo i proverim da test padne. Primer: kad čitanje računa i stare odgovore, padne 5-čvorni scenario 50/50. Docker test u prvoj verziji **nije** uhvatio leader-a koji čita lokalno, jer su svi klijenti otišli sa odsečenog čvora. Dodao sam vezane čitače i sada ga hvata u 3 od 6 rundi. Test bez mutacije ne bih mogao da verujem.
+   Mutacije. Namerno pokvarim pravilo i proverim da test padne. Primer: kad čitanje računa i stare odgovore, padne 5-čvorni scenario 50/50. Docker test u prvoj verziji **nije** uhvatio leader-a koji čita lokalno, jer su svi klijenti otišli sa odsečenog čvora. Dodao sam vezane čitače i sada ga hvata u 2–3 od 6 rundi (zavisi od toga da li nasumičan čvor pogodi leader-a). Test bez mutacije ne bih mogao da verujem. Isto važi za sam kvar, pa ga test proverava: posle kvara na leader-u mora da vodi drugi čvor, a odsečen čvor mora i dalje da odgovara klijentima. Ta druga provera je otkrila da Docker ponekad pušta klijentski port kroz Raft mrežu (zavisi od imena mreže). Tada je „odsecanje“ bilo potpuna izolacija, a rešenje je interna mreža.
 
 5. **Šta je „ekvivalentan mutant“ i gde si ga imao?**
    To je izmena koda koja ne menja ponašanje, pa je nijedan test ne može uhvatiti. Brojanje glasova po odgovoru umesto po skupu peer-a je takva izmena: svaki peer dobija jedan RequestVote po termu, a gRPC poziv ima najviše jedan odgovor. Nisam menjao transport samo da bih napravio test. Zapisao sam to u DESIGN i ostavio komentar u kodu.
@@ -206,7 +214,7 @@ Dodatno, u testovima:
    Odbrana u dubini. Upis iz ranijeg terma je klijentu već javljen kao „outcome unknown“, pa je otvoren. Čitanje čeka da se commit-uje NOOP novog leader-a, a tada je sve pre njega zaista bezbedno. Grešku hvataju invarijante u simulaciji. Checker je vidi tek uz drugu mutaciju (čitanje pre NOOP-a), i tada 100/100.
 
 7. **Koliko traje nedostupnost kad leader padne?**
-   Merio sam u Docker-u. Posle `kill` 0,4–0,8 s: veze odmah pucaju, izbori traju 150–300 ms plus PreVote, glasanje i NOOP. Posle `pause` ili odsecanja oko 2,1 s, ali to je klijentov rok od 2 s. Klijent ne zna da je čvor mrtav dok ne istekne rok. Prvo merenje je bilo pogrešno, jer sam merio od kraja Docker poziva, a izbori su već počeli.
+   Merio sam u Docker-u. Posle `kill` 0,3–1,1 s: veze odmah pucaju, izbori traju 150–300 ms plus PreVote, glasanje i NOOP. Posle `pause` ili odsecanja oko 2,1 s, ali to je klijentov rok od 2 s. Klijent ne zna da je čvor mrtav dok ne istekne rok. Prvo merenje je bilo pogrešno, jer sam merio od kraja Docker poziva, a izbori su već počeli.
 
 8. **Zašto i simulacija i Docker?**
    Simulacija je deterministička: isti seed daje isti pad, svaki korak proverava invarijante, a 200 seed-ova se izvrši za par minuta. Ali sve je to moj model mreže. Docker pokreće pravi jar, pravi gRPC, prave fsync-ove i prave kvarove procesa. Tamo se vidi ono što model ne pokriva, recimo da klijent posle `pause` čeka ceo rok.
