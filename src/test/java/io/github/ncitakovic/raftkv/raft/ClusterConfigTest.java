@@ -1,6 +1,7 @@
 package io.github.ncitakovic.raftkv.raft;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -45,6 +46,28 @@ class ClusterConfigTest {
     }
 
     @Test
+    void ownEntryInThePeerListIsLeftOut() {
+        String all = "raftkv-0=raftkv-0.raftkv-peers:50052,raftkv-1=raftkv-1.raftkv-peers:50052,"
+                + "raftkv-2=raftkv-2.raftkv-peers:50052";
+        ClusterConfig config = fromEnv(Map.of("RAFTKV_NODE_ID", "raftkv-1", "RAFTKV_PEERS", all));
+        assertEquals("raftkv-1", config.nodeId());
+        assertEquals(List.of("raftkv-0", "raftkv-2"), List.copyOf(config.peers().keySet()));
+        assertEquals("raftkv-2.raftkv-peers:50052", config.peers().get("raftkv-2"));
+        assertFalse(config.singleNode());
+    }
+
+    @Test
+    void peerListWithOnlyThisNodeIsAOneMemberCluster() {
+        ClusterConfig config = fromEnv(Map.of("RAFTKV_NODE_ID", "a", "RAFTKV_PEERS", "a=raftkv-a:50052"));
+        assertTrue(config.singleNode());
+    }
+
+    @Test
+    void theConstructorStillRefusesThisNodeAmongItsPeers() {
+        assertThrows(IllegalArgumentException.class, () -> new ClusterConfig("a", 50052, Map.of("a", "h:1")));
+    }
+
+    @Test
     void peersRequireANodeId() {
         assertThrows(IllegalArgumentException.class, () -> fromEnv(Map.of("RAFTKV_PEERS", "b=raftkv-b:50052")));
     }
@@ -52,7 +75,7 @@ class ClusterConfigTest {
     @Test
     void rejectsInvalidSettings() {
         for (String peers : List.of("b", "b=", "=host:1", "b=host", "b=host:", "b=host:x", "b=host:70000",
-                "b=h:1,b=h:2", "b=h:1,a=h:2")) {
+                "b=h:1,b=h:2", "b=h:1,a=h:2,a=h:3", "b=h:1,a=h:x")) {
             assertThrows(IllegalArgumentException.class,
                     () -> fromEnv(Map.of("RAFTKV_NODE_ID", "a", "RAFTKV_PEERS", peers)), peers);
         }

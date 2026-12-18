@@ -38,6 +38,10 @@ public record ClusterConfig(String nodeId, int raftPort, Map<String, String> pee
      * {@code RAFTKV_PEERS} the node is a one-member Raft cluster: no peers, and {@code RAFTKV_NODE_ID}
      * is optional (default {@value #DEFAULT_SINGLE_NODE_ID}).
      *
+     * <p>{@code RAFTKV_PEERS} may list every member, this node included: its own entry is checked like
+     * the others and then left out. So all members can share one setting, as the pods of a Kubernetes
+     * StatefulSet share one template.
+     *
      * @param env looks up an environment variable ({@code System::getenv} in production)
      * @throws IllegalArgumentException if the variables are set but invalid
      */
@@ -57,7 +61,9 @@ public record ClusterConfig(String nodeId, int raftPort, Map<String, String> pee
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("RAFTKV_RAFT_PORT is not a number: " + port, e);
         }
-        return new ClusterConfig(nodeId, raftPort, parsePeers(peers));
+        Map<String, String> others = parsePeers(peers);
+        others.remove(nodeId);
+        return new ClusterConfig(nodeId, raftPort, others);
     }
 
     /** True if this node is the only member: it needs no node-to-node service. */

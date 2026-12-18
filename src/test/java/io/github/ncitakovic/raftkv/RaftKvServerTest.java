@@ -12,8 +12,12 @@ import io.github.ncitakovic.raftkv.api.v1.GetResponse;
 import io.github.ncitakovic.raftkv.api.v1.KeyValueGrpc;
 import io.github.ncitakovic.raftkv.api.v1.PutRequest;
 import io.github.ncitakovic.raftkv.raft.ClusterConfig;
+import io.github.ncitakovic.raftkv.server.HealthReporter;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.grpc.health.v1.HealthCheckRequest;
+import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
+import io.grpc.health.v1.HealthGrpc;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -98,6 +102,43 @@ class RaftKvServerTest {
     @Test
     void noWarningWithoutAMilestoneOneLog() {
         assertFalse(RaftKvServer.warnAboutMilestoneOneLog(dataDir));
+    }
+
+    @Test
+    void singleNodeIsAliveAndReadyOnceItLeads() throws Exception {
+        RaftKvServer server = new RaftKvServer(0, dataDir, SINGLE);
+        server.start();
+        ManagedChannel channel = channel(server);
+        try {
+            client(channel).put(put("k", "v")); // committed, so the node leads
+            assertEquals(ServingStatus.SERVING, health(channel, HealthReporter.LIVENESS));
+            assertEquals(ServingStatus.SERVING, health(channel, HealthReporter.READINESS));
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.stop();
+        }
+    }
+
+    @Test
+    void clusterMemberWithoutReachablePeersIsAliveButNotReady() throws Exception {
+        // Nothing listens on ports 1 and 2: this node can never win an election or hear a leader.
+        ClusterConfig alone = new ClusterConfig("a", 0, Map.of("b", "localhost:1", "c", "localhost:2"));
+        RaftKvServer server = new RaftKvServer(0, dataDir, alone);
+        server.start();
+        ManagedChannel channel = channel(server);
+        try {
+            assertEquals(ServingStatus.SERVING, health(channel, HealthReporter.LIVENESS));
+            assertEquals(ServingStatus.NOT_SERVING, health(channel, HealthReporter.READINESS));
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.stop();
+        }
+    }
+
+    private static ServingStatus health(ManagedChannel channel, String service) {
+        return HealthGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS)
+                .check(HealthCheckRequest.newBuilder().setService(service).build())
+                .getStatus();
     }
 
     private static ManagedChannel channel(RaftKvServer server) {

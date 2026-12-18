@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -46,6 +47,8 @@ class RaftNodeTest {
     private FakeScheduler scheduler;
     private InMemoryTransport transport;
     private RaftNode node;
+    /** Every status change and stop the node reported, in order ("stopped" for a stop). */
+    private final List<Object> events = new ArrayList<>();
 
     @BeforeEach
     void setUp() throws IOException {
@@ -80,6 +83,17 @@ class RaftNodeTest {
         }
         node = new RaftNode("n1", peers, state, raftLog, stateMachine, transport, scheduler,
                 new FixedRandom(TIMEOUT), RaftConfig.defaults());
+        node.setStatusListener(new StatusListener() {
+            @Override
+            public void statusChanged(RaftStatus status) {
+                events.add(status);
+            }
+
+            @Override
+            public void stopped() {
+                events.add("stopped");
+            }
+        });
         node.start();
         scheduler.runPending();
     }
@@ -559,5 +573,64 @@ class RaftNodeTest {
                 stateMachine, transport, scheduler, new FixedRandom(TIMEOUT), RaftConfig.defaults()));
         assertThrows(IllegalArgumentException.class, () -> new RaftNode("n1", List.of("n2", "n2"), state, raftLog,
                 stateMachine, transport, scheduler, new FixedRandom(TIMEOUT), RaftConfig.defaults()));
+    }
+
+    // ---- status listener (feeds the readiness check) ----
+
+    @Test
+    void listenerSeesTheElectionStepByStep() {
+        startLeader();
+
+        assertEquals(List.of(
+                new RaftStatus(Role.PRE_CANDIDATE, 0, Optional.empty()),
+                new RaftStatus(Role.CANDIDATE, 1, Optional.empty()),
+                new RaftStatus(Role.LEADER, 1, Optional.of("n1"))), events);
+    }
+
+    @Test
+    void listenerSeesAFollowerLearnTheLeaderAndLoseItInANewerTerm() throws Exception {
+        startNode(List.of("n2", "n3"));
+        assertEquals(List.of(), events, "starting as a follower of nobody changes nothing");
+
+        heartbeatFrom("n2", 2);
+        heartbeatFrom("n2", 2); // no change: not reported again
+        requestVoteFrom("n3", 3, 0, 0); // a newer term: follower again, leader not known yet
+
+        assertEquals(List.of(
+                new RaftStatus(Role.FOLLOWER, 2, Optional.of("n2")),
+                new RaftStatus(Role.FOLLOWER, 3, Optional.empty())), events);
+    }
+
+    @Test
+    void listenerSeesALeaderStepDown() throws Exception {
+        startLeader();
+        events.clear();
+
+        requestVoteFrom("n3", 3, 1, 1);
+
+        assertEquals(List.of(new RaftStatus(Role.FOLLOWER, 3, Optional.empty())), events);
+    }
+
+    @Test
+    void listenerIsToldOnceWhenTheNodeStops() {
+        startLeader();
+        events.clear();
+
+        node.stop();
+        node.stop();
+        scheduler.runPending();
+
+        assertEquals(List.of("stopped"), events);
+    }
+
+    @Test
+    void listenerIsToldWhenTheNodeStopsAfterAnError() throws Exception {
+        startNode(List.of("n2", "n3"));
+        Files.delete(stateDir);
+        scheduler.advance(TIMEOUT);
+
+        preVote("n2", true); // startElection cannot persist the new term: fail-stop
+
+        assertEquals(List.of(new RaftStatus(Role.PRE_CANDIDATE, 0, Optional.empty()), "stopped"), events);
     }
 }
