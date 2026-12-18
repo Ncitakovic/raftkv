@@ -290,6 +290,23 @@ class ChaosClientTest {
     }
 
     @Test
+    void pinnedClientStaysOnItsNode() {
+        leaderIs("a", true);
+        stores.get("b").mode = Mode.FOLLOWER;
+        ChaosClient pinned = ChaosClient.pinned("p", "b", channels.get("b"), history, DEADLINE, pauses::add);
+
+        assertEquals(new Result(Outcome.FAILED, null, 1), pinned.get("k"), "one attempt, refused");
+        assertEquals("b", pinned.target(), "it ignores the hint");
+        stores.get("b").mode = Mode.SILENT;
+        assertEquals(Outcome.UNKNOWN, pinned.get("k").outcome());
+        assertEquals("b", pinned.target(), "and stays after a timeout");
+        stores.get("b").mode = Mode.LEADER;
+        assertEquals(Outcome.OK, pinned.get("k").outcome());
+        assertEquals(List.of(Operation.Outcome.FAIL, Operation.Outcome.OPEN, Operation.Outcome.OK), outcomes());
+        assertTrue(pauses.isEmpty());
+    }
+
+    @Test
     void deleteAtTheLeader() {
         leaderIs("a", true);
         ChaosClient client = client("c1");

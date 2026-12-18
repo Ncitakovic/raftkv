@@ -68,6 +68,11 @@ public final class History {
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
+    /** The history's clock now, in the unit of the operations' report times. */
+    public long now() {
+        return clock.getAsLong();
+    }
+
     public synchronized Call invokeRead(String client, String key) {
         return invoke(client, Kind.READ, key, null);
     }

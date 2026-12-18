@@ -76,6 +76,7 @@ public final class ChaosClient {
     private final int maxAttempts;
     private final Duration retryPause;
     private final LongConsumer pause;
+    private final boolean followLeader;
     private String target;
     private long nextValue;
 
@@ -88,6 +89,21 @@ public final class ChaosClient {
      */
     public ChaosClient(String name, Map<String, ManagedChannel> channels, History history, Duration deadline,
             int maxAttempts, Duration retryPause, LongConsumer pause) {
+        this(name, channels, history, deadline, maxAttempts, retryPause, pause, true);
+    }
+
+    /**
+     * A client <i>pinned</i> to one node: it sends every attempt there, whatever the answer, like an
+     * application that talks only to its local replica. A chaos test uses one per node to see what
+     * each node answers, e.g. whether a leader that was cut off still serves reads.
+     */
+    public static ChaosClient pinned(String name, String node, ManagedChannel channel, History history,
+            Duration deadline, LongConsumer pause) {
+        return new ChaosClient(name, Map.of(node, channel), history, deadline, 1, Duration.ZERO, pause, false);
+    }
+
+    private ChaosClient(String name, Map<String, ManagedChannel> channels, History history, Duration deadline,
+            int maxAttempts, Duration retryPause, LongConsumer pause, boolean followLeader) {
         this.name = Objects.requireNonNull(name, "name");
         this.nodes = List.copyOf(channels.keySet());
         if (nodes.isEmpty()) {
@@ -103,6 +119,7 @@ public final class ChaosClient {
         this.maxAttempts = maxAttempts;
         this.retryPause = Objects.requireNonNull(retryPause, "retryPause");
         this.pause = Objects.requireNonNull(pause, "pause");
+        this.followLeader = followLeader;
         this.target = nodes.getFirst();
     }
 
@@ -212,12 +229,16 @@ public final class ChaosClient {
             switch (code) {
                 case FAILED_PRECONDITION -> {
                     history.fail(call); // a follower refused: nothing reached the log
-                    target = leaderHint(e.getTrailers()).filter(stubs::containsKey).orElseGet(this::nextNode);
+                    if (followLeader) {
+                        target = leaderHint(e.getTrailers()).filter(stubs::containsKey).orElseGet(this::nextNode);
+                    }
                 }
                 case INVALID_ARGUMENT -> history.fail(call); // refused before Raft
                 default -> {
                     history.unknown(call); // UNAVAILABLE, DEADLINE_EXCEEDED, INTERNAL, ...: may have happened
-                    target = nextNode();
+                    if (followLeader) {
+                        target = nextNode();
+                    }
                 }
             }
             return code;
