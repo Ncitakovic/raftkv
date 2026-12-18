@@ -19,6 +19,7 @@
         <protobuf.version>3.25.5</protobuf.version>
         <junit.version>5.11.3</junit.version>
         <slf4j.version>2.0.16</slf4j.version>
+        <testcontainers.version>1.21.3</testcontainers.version>
     </properties>
 
     <dependencyManagement>
@@ -75,6 +76,13 @@
         <dependency>
             <groupId>io.grpc</groupId>
             <artifactId>grpc-inprocess</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Docker chaos tests (profile "chaos"); compiled always, run only with -Pchaos. -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
+            <version>${testcontainers.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
@@ -146,4 +154,36 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!--
+          ./mvnw verify -Pchaos: after the normal build and tests, runs the Docker chaos tests
+          (*ChaosIT) against a 3-node cluster in containers built from target/raftkv.jar. Needs Docker.
+        -->
+        <profile>
+            <id>chaos</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>3.5.2</version>
+                        <configuration>
+                            <includes>
+                                <include>**/*ChaosIT.java</include>
+                            </includes>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

@@ -509,6 +509,37 @@ As built (step 4), `ChaosClient` in test code (package `io.github.ncitakovic.raf
 - **Tests** (13): three in-process gRPC servers running the real `KeyValueService` over a scripted store per node (leader, follower with or without a hint, "outcome unknown", not ready, silent, down): writes and reads at the leader, absent keys, following the hint, no hint, an unknown hint, an open write that is not retried, a not-ready read retried after a pause, a missed deadline, a node that is down, invalid input, giving up after the attempt limit, delete, and 4 concurrent clients whose shared history the checker finds linearizable.
 - **Mutation checks** (not committed): recording `UNAVAILABLE` as a certain failure fails 4 tests; ignoring the leader hint fails "follows the leader hint".
 
+As built (step 5), `DockerChaosIT` with `DockerCluster` (Testcontainers), run by `./mvnw verify -Pchaos` (failsafe, after `package`; plain `./mvnw verify` compiles it but does not run it):
+
+- **Cluster.** 3 containers built from `target/raftkv.jar` on a plain JRE image (a test run does not rebuild the project inside Docker; CI still builds the production `Dockerfile` separately). Each container is on two networks: the default bridge, where its client port is published on a fixed host port (picked free at start, so a killed and restarted container keeps it), and a Raft network of its own, under the alias its peers use (`raftkv-a`, ...).
+- **Faults**, one per round, each against the leader or against a random node: `docker kill` + start (same container, same data), `docker pause` / `unpause`, and taking the node off the Raft network / putting it back (cut off from its peers, still reachable by clients). 6 rounds, about 100 s.
+- **A round:** 4 clients that follow the leader write and read 24 fresh keys (half reads, half puts; no deletes, see below); **one pinned reader per node** reads only from that node, whatever it answers; after 3 s the fault, for 5 s; heal; 5 s more; then a final read of every key through the leader.
+- **Checked every round:** the history is linearizable; every acknowledged write is still readable (the final value of its key is that write or one that may have come after it; with no deletes, "absent" is allowed only for keys with no acknowledged write); at least 20 acknowledged writes; and once the cluster is quiet, the three `raft-log` files (copied out of the containers and read with `RaftLog`) are identical.
+- **Real time.** This is the one test that waits in real time (it measures a real cluster, whose clock cannot be injected); every wait goes through `DockerChaosIT.pause`. The unit and simulation tests keep the no-`Thread.sleep` rule.
+
+**Two lessons from building it:**
+
+1. *The test first missed the bug it exists for.* A store that serves reads locally on a node that believes it leads (followers still refuse) passed all 6 rounds. A probe showed the cut-off leader does answer such reads; but the clients had all moved away from it: each one's first request after the fault timed out (some during the Docker call itself) and it went on to another node, which sent it to the new leader. A client that keeps reading from the old leader is what reveals it, so the test now has one pinned reader per node (like an application that talks only to its local replica). With correct code, the pinned reader of a cut-off leader only times out (open: harmless).
+2. *Measuring from the end of the Docker call is wrong.* On Docker Desktop `docker kill` takes 0.6–0.7 s to return, and by then the followers of a killed leader are already electing a new one: "first write after the fault" came out at 40–90 ms, faster than an election timeout. The report now gives the stretch without an acknowledged write from the last one before the call to the first one after it, with the call's own duration next to it.
+
+**Mutation checks** (not committed; the mutated jar runs in the containers):
+
+| Mutation in `RaftKvStore.read` | Result |
+|---|---|
+| Get served locally on every node | 1 of 6 rounds fails, "NOT linearizable" (a lagging follower, already before the fault) |
+| Get served locally only on a node that believes it leads | before the pinned readers: **0 of 6**; with them: **3 of 6** fail, "NOT linearizable": cut off from the Raft network (twice: leader target, and the random node was the leader), and **paused leader**: after `unpause` it still believes it leads and, with the mutation, answers reads before it learns of the newer term |
+
+**Stability and measurements** (Windows laptop, Docker Desktop 28; 3 runs in a row with the final test, all 18 rounds green; 4 earlier runs of the previous version green too):
+
+| Fault | No acknowledged write across the fault | Docker call | Longest stretch in the round |
+|---|---|---|---|
+| kill the leader | 0.71–0.81 s | 0.69–0.73 s | 0.44–0.51 s |
+| pause the leader | 2.11–2.15 s | ≈ 0.04 s | 2.10–2.15 s |
+| cut the leader off | 2.20–2.35 s | 0.27–0.39 s | 2.08–2.16 s |
+| fault on a follower | 0.07–0.31 s (mostly the Docker call) | | 0.11–0.13 s |
+
+Reading them: after a **kill**, the clients' connections to the dead node fail at once, so the unavailability is the election itself plus a hop to the new leader, about **0.5 s** (election timeout 150–300 ms, PreVote and vote round trips, the NOOP). A **paused or cut-off** leader does not fail connections: the clients wait for their 2 s deadline before they move on, so the window seen by clients is **≈ 2.1 s** and is set by the client deadline, not by Raft (the election itself completes in well under 1 s, as after a kill). A shorter client deadline would shorten it, at the price of more "outcome unknown" writes. A fault on a follower costs nothing visible.
+
 ### 5.4 Steps
 
 Each step is a branch `milestone-4/<step-name>` and a pull request.
@@ -519,7 +550,7 @@ Each step is a branch `milestone-4/<step-name>` and a pull request.
 | 2 | `linearizability-checker` (done) | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
 | 3 | `sim-histories` (done) | Concurrent clients with retries and timeouts in the simulation, random faults; each run's history goes to the checker | e.g. 200 seeds in CI, more by hand (`-Dsim.seeds=…`); mutations: reads without confirmation and dropping the current-term rule must yield non-linearizable histories |
 | 4 | `chaos-client` (done) | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
-| 5 | `docker-chaos` | Testcontainers, 3 nodes, a nemesis (kill, pause or disconnect the leader or a random minority), concurrent clients | every round: the history is linearizable, every acknowledged write is readable at the end, logs agree; **measured:** time from losing the leader to the first successful write, and the window without service |
+| 5 | `docker-chaos` (done) | Testcontainers, 3 nodes, a nemesis (kill, pause or disconnect the leader or a random minority), concurrent clients | every round: the history is linearizable, every acknowledged write is readable at the end, logs agree; **measured:** time from losing the leader to the first successful write, and the window without service |
 | 6 | `failure-run` | CI job for the chaos profile, README, DESIGN, `docs/milestone-4-explained.sr.md` | the chaos suite N times in a row without a failure |
 
 **Stop and ask** (on top of the milestone-3 rules): the ReadIndex mutation does not fail in the simulation; the hostile network finds a violated invariant in existing code (the cause and a proposed fix come first, before the rules in `RaftNode` or the handlers change; obvious small slips excepted); the checker calls a history from the real cluster non-linearizable; a Docker chaos test is flaky; anything changes what clients see.

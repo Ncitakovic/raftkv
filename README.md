@@ -119,6 +119,10 @@ grpcurl -plaintext -d '{"key":"x"}' localhost:50061 raftkv.v1.KeyValue/Get
 
 > **Windows:** if `up` fails with `ports are not available ... 50061`, Hyper-V has reserved that port range (`netsh int ipv4 show excludedportrange protocol=tcp`). Change the host ports in the compose file, e.g. to 55051/55061/55071.
 
+### Chaos tests (Docker)
+
+`./mvnw verify -Pchaos` also starts a 3-node cluster in Docker containers (Testcontainers; Docker must be running) and, round by round, kills, pauses or cuts off the leader or a random node while concurrent clients write and read. Every round's client history must be linearizable, every acknowledged write must still be readable, and the nodes' Raft logs must end up identical. It prints how long writes were unavailable after each fault (about 0.5 s after a leader is killed; about 2 s, the client deadline, when it is paused or cut off). Details: [DESIGN §5.3](docs/DESIGN.md).
+
 ## Architecture
 
 ```
@@ -149,7 +153,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 1 | Single-node store: gRPC API, write-ahead log, crash recovery, Docker, CI | ✅ Done |
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
-| 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | 🔨 In progress (step 4 of 6 done) |
+| 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | 🔨 In progress (step 5 of 6 done) |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes | ⏳ Planned |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
 
