@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -22,7 +23,10 @@ import java.util.Optional;
 import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.function.ToIntFunction;
 import java.util.stream.LongStream;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -58,6 +62,12 @@ class ClusterWorkloadTest {
     static final int ATTEMPTS_PER_KEY = 90;
     static final long WORKLOAD_MS = 6_000;
     static final long CLIENT_TIMEOUT_MS = 1_000;
+    /**
+     * Fewer successful client operations (reads + writes) in a run make it a "vacuous history". Over
+     * the 200 CI seeds the spread was 73 / 317 / 535 (min / median / max), so 50 leaves room below the
+     * worst seed while still failing a run that did almost nothing.
+     */
+    static final int MIN_SUCCESSFUL_OPS = 50;
     private static final long LIMIT_MS = 10_000;
 
     @TempDir
@@ -112,24 +122,72 @@ class ClusterWorkloadTest {
         assertTrue(clients.stream().allMatch(c -> c.done), "clients still busy: " + cluster.describe());
         finalReads(ids);
 
+        RunStats stats = RunStats.of(seed, history.operations());
+        STATS.add(stats);
         Result result = LinearizabilityChecker.check(history);
         assertTrue(result.linearizable(), () -> "seed " + seed + ": " + result + "\nnemesis: " + nemesis.log
                 + "\n" + cluster.describe());
-        // Not vacuous: the run did real work.
-        assertTrue(count(Kind.WRITE, Outcome.OK) >= 10, () -> "too few acknowledged writes: " + summary());
-        assertTrue(count(Kind.READ, Outcome.OK) >= 10, () -> "too few successful reads: " + summary());
+        assertTrue(stats.successful() >= MIN_SUCCESSFUL_OPS, () -> "vacuous history: only " + stats.successful()
+                + " successful operations, at least " + MIN_SUCCESSFUL_OPS + " needed; " + stats
+                + "\nnemesis: " + nemesis.log + "\n" + cluster.describe());
     }
 
-    private long count(Kind kind, Outcome outcome) {
-        return history.operations().stream().filter(op -> op.kind() == kind && op.outcome() == outcome).count();
-    }
+    /**
+     * What one run's clients did (the final reads excluded): per reads and writes (deletes included),
+     * how many succeeded, certainly failed (a follower's refusal), or stayed open.
+     */
+    record RunStats(long seed, int readsOk, int readsFailed, int readsOpen, int writesOk, int writesFailed,
+            int writesOpen) {
 
-    private String summary() {
-        Map<String, Long> counts = new HashMap<>();
-        for (Operation op : history.operations()) {
-            counts.merge(op.kind() + " " + op.outcome(), 1L, Long::sum);
+        static RunStats of(long seed, List<Operation> ops) {
+            int[] c = new int[6];
+            for (Operation op : ops) {
+                if (op.client().equals("final")) {
+                    continue;
+                }
+                int base = op.kind() == Kind.READ ? 0 : 3;
+                c[base + op.outcome().ordinal()]++; // OK, FAIL, OPEN
+            }
+            return new RunStats(seed, c[0], c[1], c[2], c[3], c[4], c[5]);
         }
-        return counts + " " + cluster.describe();
+
+        int successful() {
+            return readsOk + writesOk;
+        }
+
+        @Override
+        public String toString() {
+            return "seed " + seed + ": reads ok/failed/open " + readsOk + "/" + readsFailed + "/" + readsOpen
+                    + ", writes ok/failed/open " + writesOk + "/" + writesFailed + "/" + writesOpen;
+        }
+    }
+
+    private static final List<RunStats> STATS = Collections.synchronizedList(new ArrayList<>());
+
+    @BeforeAll
+    static void resetStats() {
+        STATS.clear();
+    }
+
+    /** Prints the totals, the spread of successful operations per run, and the worst seed. */
+    @AfterAll
+    static void printStats() {
+        if (STATS.isEmpty()) {
+            return;
+        }
+        List<RunStats> runs = new ArrayList<>(STATS);
+        runs.sort(Comparator.comparingInt(RunStats::successful));
+        RunStats total = new RunStats(-1, sum(runs, RunStats::readsOk), sum(runs, RunStats::readsFailed),
+                sum(runs, RunStats::readsOpen), sum(runs, RunStats::writesOk), sum(runs, RunStats::writesFailed),
+                sum(runs, RunStats::writesOpen));
+        System.out.println("ClusterWorkloadTest: " + runs.size() + " runs; total " + total.toString().substring(9)
+                + "; successful operations per run min/median/max " + runs.getFirst().successful() + "/"
+                + runs.get(runs.size() / 2).successful() + "/" + runs.getLast().successful()
+                + "; worst " + runs.getFirst());
+    }
+
+    private static int sum(List<RunStats> runs, ToIntFunction<RunStats> field) {
+        return runs.stream().mapToInt(field).sum();
     }
 
     /** One read of every key through the leader, after everything healed; retried until it succeeds. */

@@ -470,15 +470,22 @@ As built (step 3):
 - **`ClusterWorkloadTest`**: 4 concurrent clients, 8 keys, 6 s of simulated time on the hostile network; 3 nodes for even seeds, 5 for odd ones. **200 seeds in CI**; more with `-Dsim.seeds=N` (`-Dsim.firstSeed=S` to start elsewhere). Clients send to the node they believe leads, follow the leader hint of a refusal, give up after 1 s, and pause 10–60 ms between operations; every attempt is its own operation, every write attempt writes a new value. 50% reads, 40% writes, 10% deletes; at most 90 attempts per key, so a key stays under the checker's limit of 100 even with the final read.
 - **Nemesis**, every 300–1200 ms: crash a node (at most a minority down), restart one, cut off the current leader, cut off a random minority, or heal. A new partition replaces the previous one: in a first version partitions piled up, and one seed spent 4.5 s with no majority anywhere (safe, but the run checked almost nothing). Then everything heals, every node restarts, and a final read of every key goes through the leader.
 - **Outcomes, as the real client will see them**: only `NotLeaderException` (`FAILED_PRECONDITION`) is a certain failure; everything else, every kind of `UNAVAILABLE` and every timeout, leaves the operation open. The step-2 scenario was changed to the same rule (it had counted "node not running" as failed).
-- Each run must have at least 10 acknowledged writes and 10 successful reads, so it is not vacuous; the per-step invariants stay on. `-Dsim.invariants=off` turns them off, **only for mutation checks by hand**, to show what the client history alone reveals.
+- **History statistics.** Every run counts its clients' operations (final reads excluded): ok / certainly failed / open, for reads and writes (deletes included) separately. A run with fewer than **50 successful operations** fails with "vacuous history". At the end the test prints the totals, the spread and the worst seed. Over the 200 CI seeds:
+
+  | | ok | certainly failed | open |
+  |---|---|---|---|
+  | reads | 31,581 | 5,624 | 636 |
+  | writes | 31,243 | 5,221 | 901 |
+
+  Successful operations per run: **min 73, median 317, max 535**; the worst run is seed 56 (5 nodes): 44 reads and 29 writes succeeded, about 300 attempts were refused while the leader moved. N = 50 leaves room below the worst seed. The per-step invariants stay on. `-Dsim.invariants=off` turns them off, **only for mutation checks by hand**, to show what the client history alone reveals.
 - **Cost**: about 1.9 s per run on a Windows laptop (≈ 6 min for 200 seeds; almost all of it the simulation and its fsyncs, the checker takes milliseconds); CI on Linux is about 5 × faster.
-- **Figure 8 with a client history.** The Figure 8 scenario now records a history too: s1's old writes (open, it crashed), reads of `old5` on s1 in step 3, and a final read after s3 took over. It needed two changes to be able to show anything: s1 has 250 old entries instead of 70 (a read needs a confirmation round, and that request carries the next batch; with 70 the second batch already held s1's NOOP, which made the commit legitimate), and s2 restarts in step 4 (see the third protection below).
+- **Figure 8 with a client history**, a second scenario next to the original (PR #21 had changed the original in place; it was restored in the next step and is unchanged: 70 entries, no restart of s2; M2 still fails it 50 / 50 per network through the invariants, "Leader … lacks committed entry"). The new one records a history: s1's old writes (open, it crashed), reads of `old5` on s1 in step 3, and a final read after s3 took over. It needed two changes to be able to show anything: s1 has 250 old entries instead of 70 (a read needs a confirmation round, and that request carries the next batch; with 70 the second batch already held s1's NOOP, which made the commit legitimate), and s2 restarts in step 4 (see the third protection below).
 
 **Mutation checks for step 3** (not committed; `-Dsim.invariants=off` unless noted):
 
 | Mutation | Result |
 |---|---|
-| M1: answer reads without a confirmation round | workload: **16 / 200** histories not linearizable |
+| M1: answer reads without a confirmation round | workload: **16 / 200** histories not linearizable. In all 16 the stale read happened while a leader was cut off: 10 under "isolate leader", 6 under a one-node partition that had cut off the leader; 0.2–3.3 s after the cut. It takes a client that still sends reads to the old leader (it believes it leads and answers at once) after the majority acknowledged a newer write to the same key |
 | M2: count replicas of old-term entries (no current-term rule) | workload: 0 / 200, and 0 / 200 with the invariants on too: the unsafe state never arises there. Figure 8 history: 0 / 100. **Caught by the invariants only** (Figure 8: 50 / 50 per network) |
 | reads before the leader's own NOOP commits (no wait at `RaftNode.java:241`) alone | Figure 8 history: 0 / 100 (s1's commit index is still 1, so it reads absent: stale is impossible) |
 | **M2 + no NOOP wait** (double mutation) | Figure 8: **100 / 100 rejected by the checker**: `write old5 = x5` open, s1 reads `x5`, the final read after s3 took over returns absent. With the invariants on: 100 / 100 "Leader … lacks committed entry" |
@@ -492,6 +499,16 @@ A third protection holds while a node stays up: a follower refuses an AppendEntr
 
 Not done: the burst mode considered for M2 (more than 64 proposals to a cut-off leader, to reach Figure 8 in random runs). M2 cannot show in a client history on its own anyway, so it would only add CI time.
 
+As built (step 4), `ChaosClient` in test code (package `io.github.ncitakovic.raftkv.chaos`), for the Docker tests of step 5:
+
+- **One client = one logical process** over the real gRPC API (blocking stubs), one operation at a time; several clients on several threads share one `History`. `ChaosClient.monotonicHistory()` gives a history whose report times are milliseconds on `System.nanoTime` (wall-clock time can jump); the checker orders by the history's event sequence anyway.
+- **Where it sends**: to the node it believes leads. `FAILED_PRECONDITION` → the node named in the `raftkv-leader-id` trailer (a name it does not know is ignored), otherwise the next node in order; after any other error it also moves to the next node (the one it used may be down, paused or cut off).
+- **What it records**, one operation per attempt: certainly failed only for `FAILED_PRECONDITION` and `INVALID_ARGUMENT`; open for everything else (`UNAVAILABLE` of every kind, `DEADLINE_EXCEEDED`, `INTERNAL`, a lost connection).
+- **Retries**: a refused attempt is retried at once at the next node, as a new operation (a write gets a new value, `<client>-<n>`); a read with an unknown outcome is retried after a pause; a write with an unknown outcome is not retried, the result says `UNKNOWN` and the caller moves on. At most a set number of attempts per operation. Each attempt has its own gRPC deadline, shorter than the server's 5 s, so the client gives up first.
+- **No `Thread.sleep` in the client**: the pause before a retried read goes through an injected `LongConsumer`; the unit tests record it instead of waiting. The Docker test (step 5) passes a real pause, since it runs against real time.
+- **Tests** (13): three in-process gRPC servers running the real `KeyValueService` over a scripted store per node (leader, follower with or without a hint, "outcome unknown", not ready, silent, down): writes and reads at the leader, absent keys, following the hint, no hint, an unknown hint, an open write that is not retried, a not-ready read retried after a pause, a missed deadline, a node that is down, invalid input, giving up after the attempt limit, delete, and 4 concurrent clients whose shared history the checker finds linearizable.
+- **Mutation checks** (not committed): recording `UNAVAILABLE` as a certain failure fails 4 tests; ignoring the leader hint fails "follows the leader hint".
+
 ### 5.4 Steps
 
 Each step is a branch `milestone-4/<step-name>` and a pull request.
@@ -501,7 +518,7 @@ Each step is a branch `milestone-4/<step-name>` and a pull request.
 | 1 | `sim-network` | Long delays, reordering, duplication in `SimulatedCluster`; the hostile profile for the existing scenarios; the 5-node and late-response scenarios (§5.1) | all invariants after every step; **every earlier mutation again; the ReadIndex mutation must fail in the simulation**; every bug found is fixed separately |
 | 2 | `linearizability-checker` (done) | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
 | 3 | `sim-histories` (done) | Concurrent clients with retries and timeouts in the simulation, random faults; each run's history goes to the checker | e.g. 200 seeds in CI, more by hand (`-Dsim.seeds=…`); mutations: reads without confirmation and dropping the current-term rule must yield non-linearizable histories |
-| 4 | `chaos-client` | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
+| 4 | `chaos-client` (done) | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
 | 5 | `docker-chaos` | Testcontainers, 3 nodes, a nemesis (kill, pause or disconnect the leader or a random minority), concurrent clients | every round: the history is linearizable, every acknowledged write is readable at the end, logs agree; **measured:** time from losing the leader to the first successful write, and the window without service |
 | 6 | `failure-run` | CI job for the chaos profile, README, DESIGN, `docs/milestone-4-explained.sr.md` | the chaos suite N times in a row without a failure |
 
