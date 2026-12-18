@@ -149,6 +149,22 @@ class DockerChaosIT {
             inject(fault, victim);
             faultEnd = history.now(); // the fault took effect somewhere between the two
             pause(FAULT_FOR_MS);
+            // The fault must have taken effect: a leader that was killed, paused or cut off is replaced.
+            String leaderDuring = cluster.leader().orElse("none");
+            hit += "; leader during the fault " + leaderDuring;
+            if (victim.equals(leaderBefore)) {
+                String v = victim;
+                assertTrue(!leaderDuring.equals(v) && !leaderDuring.equals("none"),
+                        () -> round + ": the fault on leader " + v + " did not take effect, leader during it: "
+                                + leaderDuring + "\n" + cluster.tailOfLogs(15));
+            }
+            if (fault == Fault.DISCONNECT) {
+                // Cut off from its peers only: clients must still reach it, or a stale leader could not
+                // show itself to them.
+                String v = victim;
+                assertTrue(cluster.reachableByClients(v),
+                        () -> round + ": node " + v + " was cut off from its peers but clients cannot reach it either");
+            }
             heal(fault, victim);
             victim = null;
             pause(AFTER_HEAL_MS);

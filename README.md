@@ -6,7 +6,7 @@ A replicated key-value store in Java, built step by step on the [Raft consensus 
 
 The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes when a minority of nodes crash or get cut off from the network, **without ever losing a write it has acknowledged**. The project is a learning vehicle for distributed-systems fundamentals: consensus, replication, durability, failure detection, and testing under failure.
 
-> **Status: work in progress — milestones 1–3 of 6 complete.** A 3-node cluster elects a leader with Raft, replicates every write to a majority before acknowledging it, and serves linearizable reads. Fault-injection testing comes next. See the [roadmap](#roadmap).
+> **Status: work in progress — milestones 1–4 of 6 complete.** A 3-node cluster elects a leader with Raft, replicates every write to a majority before acknowledging it, and serves linearizable reads, checked by a linearizability checker under simulated and real (Docker) faults. Kubernetes comes next. See the [roadmap](#roadmap).
 
 ## What works today
 
@@ -15,6 +15,7 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 - **Linearizability checker** (test code): a Wing–Gong / Knossos-style search over client histories, per key, where operations with an unknown outcome stay open (they may take effect at any point after their call, or never). It checks the histories of concurrent simulated clients (retries, timeouts, leader hints) under random crashes, restarts and partitions on the hostile network, 200 seeds in CI, and catches a store that serves reads locally without ReadIndex.
 - **Log replication (Raft)**: every `Put`/`Delete` goes through the leader's log and is acknowledged only after a majority has fsync'd it and it is applied. A follower answers `FAILED_PRECONDITION` with the leader's ID in the `raftkv-leader-id` trailer. A write whose leader changed before it committed gets `UNAVAILABLE` "outcome unknown", never a false "failed".
 - **Linearizable reads (ReadIndex)**: `Get` is answered by the leader only after a majority confirms it still leads, and only once it has committed an entry of its own term, so a deposed leader never serves stale data.
+- **Docker chaos tests**: a real 3-node cluster in containers (Testcontainers); the leader or a random node is killed, paused or cut off from its peers while concurrent clients write and read over gRPC. Every round's history must be linearizable, every acknowledged write readable, and the nodes' logs identical. They run in their own CI job; 10 runs in a row passed both locally and on CI.
 - **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services.
 - **Durable Raft log**: entries are checksummed and `fsync`'d before a node acknowledges them. On startup a torn or corrupted tail (from a crash mid-write) is detected by CRC32 and cut; anything a crash cannot produce refuses to open instead of losing data.
 - **One code path**: without peers, a node is a one-member Raft cluster: same log, same commit and read path, with a majority of one.
@@ -121,7 +122,11 @@ grpcurl -plaintext -d '{"key":"x"}' localhost:50061 raftkv.v1.KeyValue/Get
 
 ### Chaos tests (Docker)
 
-`./mvnw verify -Pchaos` also starts a 3-node cluster in Docker containers (Testcontainers; Docker must be running) and, round by round, kills, pauses or cuts off the leader or a random node while concurrent clients write and read. Every round's client history must be linearizable, every acknowledged write must still be readable, and the nodes' Raft logs must end up identical. It prints how long writes were unavailable after each fault (about 0.5 s after a leader is killed; about 2 s, the client deadline, when it is paused or cut off). Details: [DESIGN §5.3](docs/DESIGN.md).
+`./mvnw verify -Pchaos` also starts a 3-node cluster in Docker containers (Testcontainers; Docker must be running) and, round by round, kills, pauses or cuts off the leader or a random node while concurrent clients write and read. Every round's client history must be linearizable, every acknowledged write must still be readable, and the nodes' Raft logs must end up identical. It prints how long writes were unavailable after each fault (0.2–1.1 s after a leader is killed; about 2.1 s, the client deadline, when it is paused or cut off). Details: [DESIGN §5.3](docs/DESIGN.md).
+
+CI runs the suite once on every push and pull request (job `chaos`). For a longer run: Actions → CI → Run workflow, with `runs` set to how many times in a row.
+
+A walk-through of milestone 4 in Serbian: [docs/milestone-4-explained.sr.md](docs/milestone-4-explained.sr.md).
 
 ## Architecture
 
@@ -153,7 +158,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 1 | Single-node store: gRPC API, write-ahead log, crash recovery, Docker, CI | ✅ Done |
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
-| 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | 🔨 In progress (step 5 of 6 done) |
+| 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes | ⏳ Planned |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
 
