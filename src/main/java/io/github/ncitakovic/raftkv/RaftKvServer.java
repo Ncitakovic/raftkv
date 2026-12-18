@@ -7,13 +7,13 @@ import io.github.ncitakovic.raftkv.raft.PersistentState;
 import io.github.ncitakovic.raftkv.raft.RaftConfig;
 import io.github.ncitakovic.raftkv.raft.RaftNode;
 import io.github.ncitakovic.raftkv.server.GrpcRaftTransport;
+import io.github.ncitakovic.raftkv.server.HealthReporter;
 import io.github.ncitakovic.raftkv.server.KeyValueService;
 import io.github.ncitakovic.raftkv.server.RaftService;
 import io.github.ncitakovic.raftkv.store.KvStateMachine;
 import io.github.ncitakovic.raftkv.store.RaftKvStore;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
-import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionService;
 import java.io.IOException;
@@ -56,6 +56,7 @@ public final class RaftKvServer {
     private final Server server;
     private final Optional<Server> raftServer; // node-to-node service; none for a single node
     private final HealthStatusManager health = new HealthStatusManager();
+    private final HealthReporter healthReporter;
     private final RaftNode node;
     private final RaftLog raftLog;
     private final ExecutorScheduler scheduler;
@@ -70,6 +71,8 @@ public final class RaftKvServer {
         KvStateMachine stateMachine = new KvStateMachine();
         this.node = new RaftNode(cluster.nodeId(), cluster.peers().keySet(), state, raftLog, stateMachine,
                 transport, scheduler, new SplittableRandom(), RaftConfig.defaults());
+        this.healthReporter = new HealthReporter(health);
+        node.setStatusListener(healthReporter);
         this.server = ServerBuilder.forPort(port)
                 .addService(new KeyValueService(new RaftKvStore(node, stateMachine), scheduler, CLIENT_TIMEOUT))
                 .addService(health.getHealthService())
@@ -103,7 +106,7 @@ public final class RaftKvServer {
         }
         node.start();
         server.start();
-        health.setStatus("", ServingStatus.SERVING);
+        healthReporter.serverStarted();
         log.info("RaftKV listening on port {} (Raft log: {} entries)", server.getPort(), raftLog.lastIndex());
     }
 

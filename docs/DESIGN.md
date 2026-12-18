@@ -629,10 +629,31 @@ Each step is a branch `milestone-5/<step-name>` and a pull request.
 
 | # | Branch | What | Main tests and checks |
 |---|---|---|---|
-| 1 | `k8s-config` | `RAFTKV_PEERS` may include this node; the readiness health service `raftkv-quorum`, driven by the node's status | unit tests: own entry ignored, other invalid lists still refused; readiness follows becoming leader, learning the leader, losing it, stopping; the server end to end (health over real gRPC); **mutation: readiness that ignores the leader's term must fail a test** |
+| 1 | `k8s-config` (done) | `RAFTKV_PEERS` may include this node; the readiness health service `raftkv-quorum`, driven by the node's status | unit tests: own entry ignored, other invalid lists still refused; readiness follows becoming leader, learning the leader, losing it, stopping; the server end to end (health over real gRPC); **mutation: readiness that ignores the leader's term must fail a test** |
 | 2 | `k8s-manifests` | `deploy/k8s/` (StatefulSet, the two Services, PDB, hardening), the kind config, the set-up script | `kubectl kustomize` renders in CI; by hand on kind: all pods ready, a write through the leader, the leader pod deleted, the write read on the new leader, all pods restarted and the write still there |
 | 3 | `k8s-e2e` | `KubernetesIT` (profile `k8s`): the rounds of §6.2 | every round checked as in §6.2; **mutation: Get served locally on a node that believes it leads must make a round fail** (as in milestone 4) |
 | 4 | `k8s-run` | CI job for kind, README ("Run on Kubernetes"), DESIGN, `docs/milestone-5-explained.sr.md`, CV bullet | the Kubernetes suite N times in a row without a failure, locally and on CI |
+
+As built (step 1):
+
+- **`ClusterConfig.fromEnv`**: `RAFTKV_PEERS` may list this node; its entry is validated like the others, then left out. A list with only this node gives a one-member cluster. The `ClusterConfig` constructor still refuses this node among its peers (a programming error there).
+- **`StatusListener`** (package `raft`): `RaftNode.setStatusListener` is told on the Raft thread about every **change** of the published `RaftStatus` (role, term, known leader; an unchanged status is not reported again) and, once, when the node **stops**, by `stop()` or by fail-stop. No polling.
+- **`HealthReporter`** (package `server`) turns that into the two health services:
+  - `""` (liveness): `NOT_SERVING` until the servers listen, then `SERVING`; **`NOT_SERVING` again if the node stops** while the process lives on, i.e. after a fail-stop (an unwritable disk or an inconsistent log). Without this, Kubernetes would keep a pod that can no longer take part in Raft. This is a small addition to the plan, which said only "the process is up"; a partitioned node still stays live.
+  - `raftkv-quorum` (readiness): `SERVING` exactly when the status names a leader (`leaderId` present), which `RaftNode` only keeps for the current term: the node is the leader, or a follower that has heard the leader of its term. Not ready while starting, campaigning, or after moving to a newer term whose leader it has not heard yet.
+- **Tests** (+15):
+  - `ClusterConfigTest` +3: own entry left out, only-this-node, constructor still strict; invalid own entries and a duplicate own entry are still refused;
+  - `RaftNodeTest` +5: the listener sees an election step by step, a follower learning and losing the leader in a newer term (no repeat for an unchanged heartbeat), a leader stepping down, one stop, a stop after an error;
+  - `HealthReporterTest` (5, over in-process gRPC): before start, alive but not ready, readiness through elections and terms (liveness unaffected), stopped;
+  - `RaftKvServerTest` +2, over real gRPC on localhost: a single node is alive and ready once it leads; a cluster member whose peers cannot be reached is alive but not ready.
+- **Mutation checks** (not committed):
+
+  | Mutation | Result |
+  |---|---|
+  | readiness ignores whether the leader of the current term is known (ready unless campaigning) | 3 tests fail (`HealthReporterTest`) |
+  | the listener is not told when the node stops | 2 tests fail (`RaftNodeTest`) |
+  | liveness stays `SERVING` after a stop | 1 test fails |
+  | every publish reported, changed or not | 3 tests fail |
 
 **Stop and ask** (on top of the milestone-3 and milestone-4 rules): a Raft rule would have to change; the checker calls a history from Kubernetes non-linearizable; an acknowledged write is missing after the all-pods restart; readiness flaps while the cluster is healthy; a Kubernetes round is flaky; a fault does not take effect as intended.
 

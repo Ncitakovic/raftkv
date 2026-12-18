@@ -127,6 +127,7 @@ public final class RaftNode {
     private record PendingRead(long readIndex, long afterSeq, CompletableFuture<Long> result) {}
 
     private volatile RaftStatus status;
+    private volatile StatusListener statusListener = StatusListener.NONE;
     private volatile long publishedCommitIndex;
     private volatile long publishedLastApplied;
 
@@ -163,6 +164,14 @@ public final class RaftNode {
         this.config = Objects.requireNonNull(config, "config");
         this.majority = (this.peerIds.size() + 1) / 2 + 1;
         this.status = new RaftStatus(Role.FOLLOWER, state.currentTerm(), Optional.empty());
+    }
+
+    /**
+     * Sets who is told about status changes and about the node stopping (e.g. the readiness health
+     * check). Set it before {@link #start()}; it is called on the Raft thread.
+     */
+    public void setStatusListener(StatusListener listener) {
+        this.statusListener = Objects.requireNonNull(listener, "listener");
     }
 
     /**
@@ -818,7 +827,11 @@ public final class RaftNode {
     }
 
     private void stopNow(String reason) {
+        boolean wasRunning = !stopped;
         stopped = true;
+        if (wasRunning) {
+            statusListener.stopped();
+        }
         cancelElectionTimer();
         cancelHeartbeatTimer();
         failPending(reason);
@@ -826,7 +839,11 @@ public final class RaftNode {
     }
 
     private void publishStatus() {
-        status = new RaftStatus(role, state.currentTerm(), Optional.ofNullable(leaderId));
+        RaftStatus next = new RaftStatus(role, state.currentTerm(), Optional.ofNullable(leaderId));
+        if (!next.equals(status)) {
+            status = next;
+            statusListener.statusChanged(next);
+        }
     }
 
     private void logRoleChange() {

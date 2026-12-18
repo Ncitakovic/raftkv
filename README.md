@@ -16,7 +16,7 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 - **Log replication (Raft)**: every `Put`/`Delete` goes through the leader's log and is acknowledged only after a majority has fsync'd it and it is applied. A follower answers `FAILED_PRECONDITION` with the leader's ID in the `raftkv-leader-id` trailer. A write whose leader changed before it committed gets `UNAVAILABLE` "outcome unknown", never a false "failed".
 - **Linearizable reads (ReadIndex)**: `Get` is answered by the leader only after a majority confirms it still leads, and only once it has committed an entry of its own term, so a deposed leader never serves stale data.
 - **Docker chaos tests**: a real 3-node cluster in containers (Testcontainers); the leader or a random node is killed, paused or cut off from its peers while concurrent clients write and read over gRPC. Every round's history must be linearizable, every acknowledged write readable, and the nodes' logs identical. They run in their own CI job; 10 runs in a row passed both locally and on CI.
-- **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services.
+- **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services. Health has two checks: `""` (liveness: the process runs; `NOT_SERVING` after a fail-stop) and `raftkv-quorum` (readiness: the node leads or knows the leader of its term).
 - **Durable Raft log**: entries are checksummed and `fsync`'d before a node acknowledges them. On startup a torn or corrupted tail (from a crash mid-write) is detected by CRC32 and cut; anything a crash cannot produce refuses to open instead of losing data.
 - **One code path**: without peers, a node is a one-member Raft cluster: same log, same commit and read path, with a majority of one.
 - **Container-ready**: multi-stage Docker image running as a non-root user, configured by environment variables.
@@ -55,7 +55,7 @@ Restart the server (or the container) and the data is still there.
 |--------------------|----------|---------|
 | `RAFTKV_PORT`      | `50051`  | Client gRPC port (`KeyValue` API) |
 | `RAFTKV_DATA_DIR`  | `./data` | Directory holding the log and the Raft state (`raft-state`) |
-| `RAFTKV_PEERS`     | (unset)  | Other cluster members, e.g. `b=raftkv-b:50052,c=raftkv-c:50052`. Unset: a one-member Raft cluster |
+| `RAFTKV_PEERS`     | (unset)  | Cluster members, e.g. `b=raftkv-b:50052,c=raftkv-c:50052`. May include this node (its own entry is ignored), so all members can share one setting. Unset: a one-member Raft cluster |
 | `RAFTKV_NODE_ID`   | (unset)  | This node's ID; required with `RAFTKV_PEERS` |
 | `RAFTKV_RAFT_PORT` | `50052`  | Node-to-node gRPC port (`Raft` service) |
 
@@ -159,7 +159,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
-| 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | 🔨 In progress (plan) |
+| 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | 🔨 In progress (step 1 of 4 done) |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
 
 ## License
