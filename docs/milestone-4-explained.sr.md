@@ -102,9 +102,9 @@ Stvaran primer iz Docker runde DISCONNECT-LEADER sa mutacijom „Get se služi l
 7. Pre lečenja test proveri da je kvar zaista delovao: vođstvo je preuzeo drugi čvor.
 8. Posle još 5 s test završava. Proverava četiri stvari:
    - checker na celoj istoriji;
-   - da se svaki potvrđen upis i dalje čita (`assertAcknowledgedWritesReadable`, linija 240);
+   - da se svaki potvrđen upis i dalje čita (`assertAcknowledgedWritesReadable`, linija 256);
    - da ima bar 20 potvrđenih upisa;
-   - da su `raft-log` fajlovi sva tri čvora identični (`assertLogsAgree`, linija 264; fajlovi se kopiraju iz kontejnera, `DockerCluster.java:199`).
+   - da su `raft-log` fajlovi sva tri čvora identični (`assertLogsAgree`, linija 280; fajlovi se kopiraju iz kontejnera, `DockerCluster.java:225`).
 
 ---
 
@@ -121,8 +121,8 @@ Stvaran primer iz Docker runde DISCONNECT-LEADER sa mutacijom „Get se služi l
 Dodatno, u testovima:
 - **Statistika istorije.** Run sa manje od 50 uspešnih operacija pada sa „vacuous history“ (`test:raft/ClusterWorkloadTest.java:130`). Run u kome skoro ništa nije uspelo ne dokazuje ništa.
 - **Nova particija zamenjuje staru** (`test:raft/ClusterWorkloadTest.java:350`, `361`). Inače se particije gomilaju i klaster dugo nema većinu.
-- **Test proverava i sam kvar:** posle kvara na leader-u vodi drugi čvor, a odsečen čvor i dalje odgovara klijentima (`test:chaos/DockerChaosIT.java`, pre `heal`).
-- **Kvar se meri od početka Docker poziva** (`test:chaos/DockerChaosIT.java:291`). Docker poziv traje do 0,7 s, a novi izbori za to vreme već počinju.
+- **Test proverava i sam kvar:** posle kvara na leader-u vodi drugi čvor, a odsečen čvor i dalje odgovara klijentima (`test:chaos/DockerChaosIT.java:152`–`167`).
+- **Kvar se meri od početka Docker poziva** (`test:chaos/DockerChaosIT.java:307`). Docker poziv traje do 0,7 s, a novi izbori za to vreme već počinju.
 
 ---
 
@@ -138,7 +138,7 @@ Dodatno, u testovima:
 - **Istorije u simulaciji su linearizabilne:** `ClusterHistoryTest` 100 pokretanja i `ClusterWorkloadTest` 200 seed-ova. Raspodela uspešnih operacija po run-u je min 73, medijana 317, max 535.
 - **Pravi klaster pod pravim kvarovima:** svaka runda je linearizabilna, potvrđeni upisi se čitaju, a logovi se slažu.
   - Lokalno (Windows, Docker Desktop): 10 uzastopnih pokretanja, 60/60 rundi zeleno.
-  - Na CI-ju (Linux): 10 uzastopnih pokretanja, 60/60.
+  - Na CI-ju (Linux, Docker 29): 10 uzastopnih pokretanja, 60/60 (ručno pokretanje sa `runs = 10`).
 - **Testovi hvataju greške** (mutacije, nisu commit-ovane):
 
   | Mutacija | Simulacija | Docker |
@@ -153,7 +153,7 @@ Dodatno, u testovima:
   | Get lokalno samo na čvoru koji misli da je leader | 100/100 | 2–3 od 6 rundi (odsečen i pauziran leader) |
 
 - **Merenja u Docker-u** (laptop):
-  - ubijen leader: 0,3–1,1 s bez potvrđenog upisa;
+  - ubijen leader: 0,3–1,1 s bez potvrđenog upisa (na CI-ju 0,2–0,6 s, jer su Docker pozivi brži);
   - pauziran ili odsečen leader: oko 2,1 s, a to određuje klijentov rok od 2 s;
   - kvar na follower-u: ništa vidljivo.
 
@@ -182,7 +182,7 @@ Dodatno, u testovima:
 - **Duplikati pri ponavljanju:** i dalje nema ID-a klijenta ni deduplikacije u state machine-u.
 - **Leader hint je samo ID čvora.** Test klijent zato ima mapu ID → adresa. `RAFTKV_ADVERTISED_ADDRESS` ostaje za kasnije.
 - **Prozor nedostupnosti posle pauze ili odsecanja leader-a zavisi od klijentovog roka** (2 s u testu, 5 s na serveru). Kraći rok daje brži prelaz, ali više „outcome unknown“ upisa.
-- **Docker test čeka u stvarnom vremenu.** To je jedini izuzetak od pravila „bez `Thread.sleep`“, jer sat pravog klastera ne može da se ubaci. Sva čekanja idu kroz `DockerChaosIT.pause` (`test:chaos/DockerChaosIT.java:321`).
+- **Docker test čeka u stvarnom vremenu.** To je jedini izuzetak od pravila „bez `Thread.sleep`“, jer sat pravog klastera ne može da se ubaci. Sva čekanja idu kroz `DockerChaosIT.pause` (`test:chaos/DockerChaosIT.java:337`).
 - **CI vreme:** ceo build oko 2 min. Chaos job je poseban i traje oko 3–4 min po pokretanju.
 - **Checker ima granice:** 100 operacija i 5 miliona konfiguracija po ključu. Duži run mora da koristi više ključeva.
 

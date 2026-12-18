@@ -566,7 +566,7 @@ As built (step 6):
   So the step-5 runs and the first local series of this step were partly weaker than intended: in some runs the DISCONNECT rounds isolated the node from everyone, a test of a crash-like fault rather than of a stale leader that clients can still reach. The mutation checks and the series below were repeated with the fix.
 - **N runs in a row, no failure.** N = 10, on both machines:
   - locally (Windows laptop, Docker Desktop 28), with the internal Raft network and both new checks: **10 / 10 runs, 60 / 60 rounds**, 102–105 s each (a first series, before the fix, had also passed 10 / 10);
-  - on CI (GitHub `ubuntu-latest`): run on the step-6 branch, result added before the merge.
+  - on CI (GitHub `ubuntu-latest`, Docker Engine 29), a manual run with `runs = 10` on the step-6 branch: **10 / 10 runs, 60 / 60 rounds**, about 92 s each, 17.5 min for the job.
 - **Mutation checks again** with the final test: Get served locally only on a node that believes it leads fails **2 of 6** rounds, "NOT linearizable" (the paused leader and the cut-off leader; in that run the random-node rounds hit followers).
 - **Measurements over the 10 local runs** (60 rounds; "the leader" includes random-node rounds that hit the leader):
 
@@ -579,7 +579,9 @@ As built (step 6):
   | pause a follower | 5 | 0.05–0.13 s | 0.03–0.05 s | 0.10–0.14 s |
   | cut a follower off | 6 | 0.14–0.24 s, mostly the Docker call | 0.13–0.18 s | 0.10–0.12 s |
 
-  So: a killed leader costs **0.3–1.1 s** of writes (election plus a hop to the new leader); a paused or cut-off leader **about 2.1 s**, which is the client's 2 s deadline; a fault on a follower costs nothing visible (the longest stretch stays at the 0.1 s of normal operation).
+  On CI (the same 10-run job) the Docker calls are faster (0.01–0.17 s) and so is a killed leader: 0.21–0.62 s without an acknowledged write (median 0.32); a paused or cut-off leader 2.04–2.15 s; a fault on a follower 0.03–0.25 s.
+
+  So: a killed leader costs **0.2–1.1 s** of writes (election plus a hop to the new leader); a paused or cut-off leader **about 2.1 s**, which is the client's 2 s deadline; a fault on a follower costs nothing visible (the longest stretch stays at the 0.1 s of normal operation).
 - **The milestone in Serbian**: `docs/milestone-4-explained.sr.md` (what it does, a code map, three flows step by step, the key rules with file:line, what the tests prove and do not prove, limits, interview questions, what to check yourself). Its hand-run mutation (count read answers to requests sent before the read, `RaftNode.java:263` `> 0`) was re-checked: the 5-node minority-leader scenario fails 100 / 100.
 
 **Stop and ask** (on top of the milestone-3 rules): the ReadIndex mutation does not fail in the simulation; the hostile network finds a violated invariant in existing code (the cause and a proposed fix come first, before the rules in `RaftNode` or the handlers change; obvious small slips excepted); the checker calls a history from the real cluster non-linearizable; a Docker chaos test is flaky; anything changes what clients see.
