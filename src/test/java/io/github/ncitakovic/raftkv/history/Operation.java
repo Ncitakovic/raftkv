@@ -43,7 +43,9 @@ public record Operation(int id, String client, Kind kind, String key, String val
             case DELETE -> "delete " + key;
         };
         String end = outcome == Outcome.OPEN ? "open" : Long.toString(returnSeq);
-        return "#" + id + " " + client + " " + what + " " + outcome + " [" + callSeq + ", " + end + "]";
+        String endTime = outcome == Outcome.OPEN ? "open" : Long.toString(returnTime);
+        return "#" + id + " " + client + " " + what + " " + outcome + " [" + callSeq + ", " + end + "] (t "
+                + callTime + ".." + endTime + ")";
     }
 
     private static String show(String value) {

@@ -248,6 +248,75 @@ class ClusterReplicationTest {
      * Here the old leader s1 comes back in a later term and copies its old-term entries to s2: they
      * are then on a majority, but must not be committed. If s1 committed them by counting, s3 (whose
      * last entry has a newer term) could still win the next election and overwrite them.
+     */
+    @ParameterizedTest(name = "{0} network, seed {1}")
+    @MethodSource("runs")
+    void entriesOfAnEarlierTermAreNotCommittedByCountingReplicas(Network network, long seed) {
+        // Steps 1-3 force an exact order of events, so they run on a calm network; step 4, where s3
+        // must overwrite the old-term entries, runs on the network under test.
+        SimulatedCluster cluster = cluster(Network.CALM, seed);
+        cluster.startAll();
+        String s1 = cluster.awaitStableLeader(LIMIT_MS);
+        long t = cluster.status(s1).term();
+        cluster.runUntil("everyone has the first NOOP", () -> IDS.stream().allMatch(id -> cluster.log(id).lastIndex() == 1),
+                LIMIT_MS);
+
+        // 1. s1 appends 70 entries of term t that nobody else receives, then crashes.
+        cluster.isolate(s1);
+        for (int i = 0; i < 70; i++) {
+            cluster.propose(s1, put("old" + i, "x"));
+        }
+        cluster.runPending();
+        cluster.run(20); // while it is cut off: its requests in flight are lost, not delivered after the heal
+        cluster.crash(s1);
+        cluster.healAll();
+
+        // 2. One of the others wins the next term and crashes before its NOOP reaches anyone.
+        List<String> rest = others(s1);
+        cluster.runUntil("a leader among " + rest,
+                () -> rest.stream().anyMatch(id -> cluster.status(id).role() == Role.LEADER), LIMIT_MS);
+        String s3 = rest.stream().filter(id -> cluster.status(id).role() == Role.LEADER).findFirst().orElseThrow();
+        String s2 = rest.stream().filter(id -> !id.equals(s3)).findFirst().orElseThrow();
+        cluster.isolate(s3);
+        cluster.crash(s3);
+        cluster.run(20); // its NOOP, in flight, is lost
+        assertEquals(1, cluster.log(s2).lastIndex(), "s3's NOOP never reached s2");
+
+        // 3. s1 restarts and leads a later term with s2's vote (s3 is still down and cut off). Its
+        //    first batch to s2 holds only entries of term t; once s2 stores it, block s1's requests
+        //    to s2 but let s2's acknowledgement through, then crash s1.
+        cluster.start(s1);
+        cluster.runUntil("s2 stores s1's first batch",
+                () -> cluster.log(s2).lastIndex() >= 1 + RaftNode.MAX_ENTRIES_PER_REQUEST, LIMIT_MS);
+        assertEquals(t, cluster.log(s2).termAt(cluster.log(s2).lastIndex()), "the batch is all term t");
+        cluster.blockRequests(s1, s2);
+        cluster.run(30);
+        cluster.crash(s1);
+
+        // 4. s3 returns. Its last entry (its NOOP, term > t) beats s2's, so it wins and overwrites
+        //    s2's term-t entries; that is safe only because none of them was committed.
+        cluster.network(network);
+        cluster.run(20); // s1's blocked requests in flight are lost before the links are healed
+        cluster.healAll();
+        cluster.start(s3);
+        cluster.runUntil("s3 leads and has repaired s2",
+                () -> cluster.status(s3).role() == Role.LEADER
+                        && cluster.log(s2).lastIndex() >= 2
+                        && cluster.log(s2).termAt(2) == cluster.log(s3).termAt(2),
+                LIMIT_MS);
+        assertEquals(Command.noop(), cluster.log(s2).entry(2).command());
+        // (Had s1 committed its term-t entries in step 3, the cluster invariants would already have failed in
+        // step 4: s3 leads without them.)
+        assertTrue(cluster.committed().values().stream().noneMatch(ClusterReplicationTest::isOld),
+                "an old-term entry was committed by counting replicas");
+    }
+
+    /**
+     * The Figure 8 scenario above, with a client history, for the double mutation of DESIGN 5.3 (no
+     * current-term rule <i>and</i> reads before the leader's NOOP commits). Two differences: s1 has 250
+     * old entries instead of 70, so several batches of old entries reach s2 before s1's NOOP does
+     * (a read's confirmation round carries the next batch), and s2 restarts in step 4, which clears
+     * its volatile commit index.
      *
      * <p>A client history is recorded too and must be linearizable: the old writes (open: s1 crashed
      * before answering), reads of {@code old5} on s1 while it leads with the old-term entries on a
@@ -257,7 +326,7 @@ class ClusterReplicationTest {
      */
     @ParameterizedTest(name = "{0} network, seed {1}")
     @MethodSource("runs")
-    void entriesOfAnEarlierTermAreNotCommittedByCountingReplicas(Network network, long seed) {
+    void figure8WithAClientHistory(Network network, long seed) {
         // Steps 1-3 force an exact order of events, so they run on a calm network; step 4, where s3
         // must overwrite the old-term entries, runs on the network under test.
         SimulatedCluster cluster = cluster(Network.CALM, seed);
