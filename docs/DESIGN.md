@@ -593,13 +593,61 @@ As built (step 6):
 - **The leader hint is only a node ID**, so the test clients need a map from ID to address. `RAFTKV_ADVERTISED_ADDRESS` stays future work (§4.9).
 - **Not covered:** clock jumps, disk faults (torn writes on a real file system, full disk, fsync lying), packet-level faults that need `NET_ADMIN`, more than 5 nodes.
 
-## 6. Milestone 5: Kubernetes (planned)
+## 6. Milestone 5: Kubernetes (in progress)
 
-- **StatefulSet**: stable pod names (`raftkv-0`, `raftkv-1`, …) give each node a fixed identity and peer address through a headless Service.
-- **PersistentVolumeClaim per pod**: the log and term/vote state must survive pod rescheduling.
-- **Probes**: the built-in gRPC health service backs Kubernetes gRPC liveness and readiness probes.
-- **PodDisruptionBudget**: stops voluntary disruptions (node drains) from taking down a majority at once.
-- **Hardening**: non-root user (already in the image), read-only root filesystem, dropped Linux capabilities, resource limits.
+Goal: run the 3-node cluster on Kubernetes as a StatefulSet, keep every guarantee of milestone 4 there (no acknowledged write lost, linearizable histories), and show it under the faults Kubernetes itself causes: deleted pods, rolling updates, node drains, all pods restarted at once.
+
+### 6.1 Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| Node identity and peers | A **StatefulSet** with 3 replicas and a **headless Service** `raftkv-peers` (`publishNotReadyAddresses: true`). The node ID is the pod name (`raftkv-0`, from the downward API); the peers are the stable DNS names `raftkv-N.raftkv-peers:50052`. **`RAFTKV_PEERS` may list every member, this node included; its own entry is ignored** (today it is refused). | A StatefulSet has one pod template, so every pod gets the same environment. Peers must be resolvable before any pod is ready, or no first leader could be elected. |
+| How clients find the leader | **Unchanged API**: a follower still answers `FAILED_PRECONDITION` with the leader's **ID** in `raftkv-leader-id`. On Kubernetes an ID maps to an address by convention: `<id>.raftkv-peers.<namespace>.svc:50051`. A client Service `raftkv` (ClusterIP) is the entry point; whichever pod it reaches either serves or names the leader. | No client-visible change. StatefulSet names are stable, so the convention is reliable; `RAFTKV_ADVERTISED_ADDRESS` stays future work (§4.9). |
+| Liveness and readiness | Two gRPC health services, probed by Kubernetes' built-in gRPC probes. **Liveness** = the existing `""` service: the process is up. **Readiness** = a new service **`raftkv-quorum`**: `SERVING` only while the node is the leader or knows the leader of its current term; it is updated from the node's status changes, not by polling. A **startup probe** gives log replay time before liveness counts. | Readiness decides when a rolling update moves to the next pod and what the PodDisruptionBudget counts as healthy. "Process up" would let a rolling update restart the next pod before the previous one has rejoined Raft. Liveness must not depend on Raft, or a partition would make Kubernetes restart healthy pods. |
+| Voluntary disruptions | **PodDisruptionBudget** `maxUnavailable: 1`; `podManagementPolicy: Parallel` (all pods start together; ordered start would deadlock: pod 1 would wait for pod 0 to be ready, which needs a quorum); rolling updates still go one pod at a time and wait for readiness. | A drain or rolling update must never take down a majority. |
+| Shutdown | On `SIGTERM` the node stops as today (health `NOT_SERVING` first, then the servers, then Raft). **No leadership transfer**: when the leader pod stops, the others elect a new leader after an election timeout. The unavailability this causes during a rolling update is **measured**. | Leadership transfer (`TimeoutNow`) is a new Raft rule with its own tests and mutations; it is future work (§6.4). |
+| Storage | One **PersistentVolumeClaim** per pod (`volumeClaimTemplates`), mounted at the data directory; it holds the Raft log and the term and vote. | A pod rescheduled or recreated keeps its log and vote: the durability rule only holds if the disk outlives the pod. |
+| Hardening | Non-root (already in the image), `runAsNonRoot`, `readOnlyRootFilesystem` (an `emptyDir` for `/tmp`), all capabilities dropped, `allowPrivilegeEscalation: false`, seccomp `RuntimeDefault`, `fsGroup` for the volume, CPU and memory requests and limits (the JVM sizes its heap from the limit). | Standard for a stateful service; nothing in RaftKV needs more. |
+| Manifests | Plain YAML with **kustomize** (`kubectl apply -k deploy/k8s`), no Helm. | Built into `kubectl`; no extra tool to install or template language to learn. |
+| Where it is tested | **kind** (Kubernetes in Docker: 1 control plane + 3 workers), locally and in a separate CI job. A Java integration test (`KubernetesIT`, Maven profile `k8s`) reuses `ChaosClient` and `LinearizabilityChecker`, reaching each pod through `kubectl port-forward`. | Real Kubernetes behaviour (scheduler, StatefulSet controller, PDB, probes) without a cloud account; the same checker as milestone 4, so the results are comparable. |
+
+### 6.2 What the Kubernetes test does
+
+- **Set-up** (a script, also used by CI): create the kind cluster, build the image and load it into kind, `kubectl apply -k`, wait until all 3 pods are ready.
+- **Clients**: as in `DockerChaosIT` (clients that follow the leader, one pinned reader per pod, unique write values, open operations for unknown outcomes), with the ID → address map pointing at the port-forwards. A port-forward dies with its pod; the test restarts it when the pod is back.
+- **Rounds** (each on fresh keys):
+  1. delete the leader pod (`kubectl delete pod`), and a random pod;
+  2. rolling restart (`kubectl rollout restart`): every pod replaced, one at a time;
+  3. drain the node of the leader pod (`kubectl drain`, which respects the PDB), then uncordon. On kind the volumes are node-local, so the pod waits for its node to come back; that is what local disks do in production too;
+  4. delete all pods at once: data and vote must come back from the volumes.
+- **Checked every round**: the history is linearizable; every acknowledged write is readable at the end; at least 20 acknowledged writes; the logs of the three pods are identical once quiet (copied with `kubectl cp`); the fault took effect (a deleted or drained leader is replaced). After round 4 additionally: every write acknowledged in earlier rounds is still there.
+- **Measured**: how long no write was acknowledged across each fault, and over a whole rolling restart.
+
+### 6.3 Steps
+
+Each step is a branch `milestone-5/<step-name>` and a pull request.
+
+| # | Branch | What | Main tests and checks |
+|---|---|---|---|
+| 1 | `k8s-config` | `RAFTKV_PEERS` may include this node; the readiness health service `raftkv-quorum`, driven by the node's status | unit tests: own entry ignored, other invalid lists still refused; readiness follows becoming leader, learning the leader, losing it, stopping; the server end to end (health over real gRPC); **mutation: readiness that ignores the leader's term must fail a test** |
+| 2 | `k8s-manifests` | `deploy/k8s/` (StatefulSet, the two Services, PDB, hardening), the kind config, the set-up script | `kubectl kustomize` renders in CI; by hand on kind: all pods ready, a write through the leader, the leader pod deleted, the write read on the new leader, all pods restarted and the write still there |
+| 3 | `k8s-e2e` | `KubernetesIT` (profile `k8s`): the rounds of §6.2 | every round checked as in §6.2; **mutation: Get served locally on a node that believes it leads must make a round fail** (as in milestone 4) |
+| 4 | `k8s-run` | CI job for kind, README ("Run on Kubernetes"), DESIGN, `docs/milestone-5-explained.sr.md`, CV bullet | the Kubernetes suite N times in a row without a failure, locally and on CI |
+
+**Stop and ask** (on top of the milestone-3 and milestone-4 rules): a Raft rule would have to change; the checker calls a history from Kubernetes non-linearizable; an acknowledged write is missing after the all-pods restart; readiness flaps while the cluster is healthy; a Kubernetes round is flaky; a fault does not take effect as intended.
+
+### 6.4 Not in this milestone
+
+- Leadership transfer on shutdown (`TimeoutNow`), so rolling updates do not wait for an election timeout.
+- Membership changes: `replicas` must stay 3 and match `RAFTKV_PEERS`; scaling the StatefulSet is not supported (joint consensus or single-server changes would be needed).
+- An address in the leader hint (`RAFTKV_ADVERTISED_ADDRESS`), TLS between nodes and clients, a Helm chart, an operator.
+
+### 6.5 Known limits and risks
+
+- **kind is not a cloud cluster**: node-local volumes, one machine, Docker networking. Faults on the network between nodes are milestone 4's subject and are not repeated here.
+- **Resources**: Docker Desktop has about 3 GB here; 4 kind nodes and 3 JVMs need small memory limits. If the limits make the JVMs pause long enough to cause elections, that is measured and reported, not hidden by raising timeouts.
+- **CI time**: creating a kind cluster takes 1–2 min; the job is separate from `build` and `chaos`.
+- **`kubectl port-forward`** goes through the API server and adds latency; the measurements are relative (before and during a fault), not absolute numbers for production.
 
 ## 7. Milestone 6: snapshots and benchmarks (planned)
 
