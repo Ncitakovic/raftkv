@@ -499,6 +499,16 @@ A third protection holds while a node stays up: a follower refuses an AppendEntr
 
 Not done: the burst mode considered for M2 (more than 64 proposals to a cut-off leader, to reach Figure 8 in random runs). M2 cannot show in a client history on its own anyway, so it would only add CI time.
 
+As built (step 4), `ChaosClient` in test code (package `io.github.ncitakovic.raftkv.chaos`), for the Docker tests of step 5:
+
+- **One client = one logical process** over the real gRPC API (blocking stubs), one operation at a time; several clients on several threads share one `History`. `ChaosClient.monotonicHistory()` gives a history whose report times are milliseconds on `System.nanoTime` (wall-clock time can jump); the checker orders by the history's event sequence anyway.
+- **Where it sends**: to the node it believes leads. `FAILED_PRECONDITION` → the node named in the `raftkv-leader-id` trailer (a name it does not know is ignored), otherwise the next node in order; after any other error it also moves to the next node (the one it used may be down, paused or cut off).
+- **What it records**, one operation per attempt: certainly failed only for `FAILED_PRECONDITION` and `INVALID_ARGUMENT`; open for everything else (`UNAVAILABLE` of every kind, `DEADLINE_EXCEEDED`, `INTERNAL`, a lost connection).
+- **Retries**: a refused attempt is retried at once at the next node, as a new operation (a write gets a new value, `<client>-<n>`); a read with an unknown outcome is retried after a pause; a write with an unknown outcome is not retried, the result says `UNKNOWN` and the caller moves on. At most a set number of attempts per operation. Each attempt has its own gRPC deadline, shorter than the server's 5 s, so the client gives up first.
+- **No `Thread.sleep` in the client**: the pause before a retried read goes through an injected `LongConsumer`; the unit tests record it instead of waiting. The Docker test (step 5) passes a real pause, since it runs against real time.
+- **Tests** (13): three in-process gRPC servers running the real `KeyValueService` over a scripted store per node (leader, follower with or without a hint, "outcome unknown", not ready, silent, down): writes and reads at the leader, absent keys, following the hint, no hint, an unknown hint, an open write that is not retried, a not-ready read retried after a pause, a missed deadline, a node that is down, invalid input, giving up after the attempt limit, delete, and 4 concurrent clients whose shared history the checker finds linearizable.
+- **Mutation checks** (not committed): recording `UNAVAILABLE` as a certain failure fails 4 tests; ignoring the leader hint fails "follows the leader hint".
+
 ### 5.4 Steps
 
 Each step is a branch `milestone-4/<step-name>` and a pull request.
@@ -508,7 +518,7 @@ Each step is a branch `milestone-4/<step-name>` and a pull request.
 | 1 | `sim-network` | Long delays, reordering, duplication in `SimulatedCluster`; the hostile profile for the existing scenarios; the 5-node and late-response scenarios (§5.1) | all invariants after every step; **every earlier mutation again; the ReadIndex mutation must fail in the simulation**; every bug found is fixed separately |
 | 2 | `linearizability-checker` (done) | History model (call, completion, open) and the checker | hand-written histories: known linearizable and non-linearizable cases; non-linearizable ones must be rejected; a time bound on large histories |
 | 3 | `sim-histories` (done) | Concurrent clients with retries and timeouts in the simulation, random faults; each run's history goes to the checker | e.g. 200 seeds in CI, more by hand (`-Dsim.seeds=…`); mutations: reads without confirmation and dropping the current-term rule must yield non-linearizable histories |
-| 4 | `chaos-client` | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
+| 4 | `chaos-client` (done) | Test client over real gRPC: follows `raftkv-leader-id`, retries, records the history | unit tests against an in-process server |
 | 5 | `docker-chaos` | Testcontainers, 3 nodes, a nemesis (kill, pause or disconnect the leader or a random minority), concurrent clients | every round: the history is linearizable, every acknowledged write is readable at the end, logs agree; **measured:** time from losing the leader to the first successful write, and the window without service |
 | 6 | `failure-run` | CI job for the chaos profile, README, DESIGN, `docs/milestone-4-explained.sr.md` | the chaos suite N times in a row without a failure |
 
