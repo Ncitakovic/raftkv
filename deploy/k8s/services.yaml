@@ -1,0 +1,33 @@
+# raftkv-peers: headless, gives each pod a stable DNS name, raftkv-N.raftkv-peers. The nodes find
+# each other through it (RAFTKV_PEERS), and a client turns the leader ID from raftkv-leader-id into
+# an address the same way: <id>.raftkv-peers.<namespace>.svc:50051.
+# publishNotReadyAddresses: a pod is ready only once there is a leader, and there is no leader until
+# the pods can reach each other, so the names must resolve before any pod is ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: raftkv-peers
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/component: node
+  ports:
+    - name: raft
+      port: 50052
+    - name: client
+      port: 50051
+---
+# raftkv: the entry point for clients. It only sends traffic to ready pods (members of a quorum).
+# Whichever pod it reaches either serves the request (the leader) or answers FAILED_PRECONDITION
+# with the leader's ID.
+apiVersion: v1
+kind: Service
+metadata:
+  name: raftkv
+spec:
+  selector:
+    app.kubernetes.io/component: node
+  ports:
+    - name: client
+      port: 50051

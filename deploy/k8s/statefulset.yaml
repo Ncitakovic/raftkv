@@ -1,0 +1,120 @@
+# Three Raft nodes. Each pod's name (raftkv-0, -1, -2) is its node ID, and each has its own volume
+# for the Raft log, term and vote. replicas must stay 3 and match RAFTKV_PEERS: membership changes
+# are not supported.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: raftkv
+spec:
+  replicas: 3
+  serviceName: raftkv-peers
+  # Start all pods together. With the default (OrderedReady), raftkv-1 would wait for raftkv-0 to
+  # be ready, and raftkv-0 is never ready alone: it needs a quorum to know a leader.
+  podManagementPolicy: Parallel
+  # Rolling updates still replace one pod at a time, each only once the previous one is ready again.
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: node
+    spec:
+      # One pod per Kubernetes node, so losing a node costs at most one Raft member.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: node
+      # On SIGTERM the node reports NOT_SERVING, stops its servers (up to 10 s for open calls), then Raft.
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: raftkv
+          image: raftkv:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: RAFTKV_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # Every pod gets the same list; each node leaves out its own entry.
+            - name: RAFTKV_PEERS
+              value: raftkv-0=raftkv-0.raftkv-peers:50052,raftkv-1=raftkv-1.raftkv-peers:50052,raftkv-2=raftkv-2.raftkv-peers:50052
+            - name: RAFTKV_RAFT_PORT
+              value: "50052"
+            - name: RAFTKV_PORT
+              value: "50051"
+            - name: RAFTKV_DATA_DIR
+              value: /var/lib/raftkv
+          ports:
+            - name: client
+              containerPort: 50051
+            - name: raft
+              containerPort: 50052
+          # Liveness: the process is up (health service ""). It does not depend on Raft, so a
+          # partitioned node is not restarted; it goes NOT_SERVING only after a fail-stop.
+          # The startup probe holds liveness back while the node replays its log.
+          startupProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Readiness: the node is the leader or knows the leader of its term (raftkv-quorum).
+          # It decides when a rolling update moves on and what the PodDisruptionBudget counts.
+          readinessProbe:
+            grpc:
+              port: 50051
+              service: raftkv-quorum
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          # The JVM takes 75% of the memory limit for its heap (-XX:MaxRAMPercentage=75).
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/raftkv
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # The JVM writes a few files under /tmp; the root file system is read-only.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

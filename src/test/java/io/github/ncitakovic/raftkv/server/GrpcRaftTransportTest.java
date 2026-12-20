@@ -35,6 +35,9 @@ import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -59,6 +62,9 @@ class GrpcRaftTransportTest {
     private ExecutorScheduler scheduler;
     private RaftNode nodeB;
     private GrpcRaftTransport transport;
+    private String nodeBServer;
+    /** The transport's clock in tests that replace channels; set by hand, never waited for. */
+    private final AtomicLong nanos = new AtomicLong();
     private RaftLog raftLog;
 
     @BeforeEach
@@ -66,7 +72,7 @@ class GrpcRaftTransportTest {
         PersistentState state = PersistentState.open(dir);
         scheduler = ExecutorScheduler.singleThread("raft-b");
         // b's own outgoing RPCs are never used in these tests.
-        GrpcRaftTransport unused = new GrpcRaftTransport(Map.of(), CALL_TIMEOUT);
+        GrpcRaftTransport unused = transport(Map.of(), CALL_TIMEOUT);
         raftLog = RaftLog.open(dir.resolve("raft-log"));
         nodeB = new RaftNode("b", List.of("a", "c"), state, raftLog, new KvStateMachine(),
                 unused, scheduler, new SplittableRandom(1), QUIET);
@@ -74,7 +80,8 @@ class GrpcRaftTransportTest {
 
         String name = InProcessServerBuilder.generateName();
         servers.add(InProcessServerBuilder.forName(name).addService(new RaftService(nodeB)).build().start());
-        transport = new GrpcRaftTransport(Map.of("b", channel(name)), CALL_TIMEOUT);
+        nodeBServer = name;
+        transport = transport(Map.of("b", () -> channel(name)), CALL_TIMEOUT);
     }
 
     @AfterEach
@@ -90,6 +97,20 @@ class GrpcRaftTransportTest {
         ManagedChannel channel = InProcessChannelBuilder.forName(serverName).build();
         channels.add(channel);
         return channel;
+    }
+
+    private GrpcRaftTransport transport(Map<String, Supplier<ManagedChannel>> factories, Duration callTimeout) {
+        return new GrpcRaftTransport(factories, callTimeout, RECONNECT_AFTER, nanos::get);
+    }
+
+    private static final Duration RECONNECT_AFTER = Duration.ofSeconds(1);
+
+    private void clockAt(long millis) {
+        nanos.set(TimeUnit.MILLISECONDS.toNanos(millis));
+    }
+
+    private static RequestVoteRequest vote() {
+        return RequestVoteRequest.newBuilder().setTerm(1).setCandidateId("a").build();
     }
 
     private static <T> T await(CompletableFuture<T> future) throws Exception {
@@ -149,7 +170,7 @@ class GrpcRaftTransportTest {
                 // Never answers, like a peer that hangs.
             }
         }).build().start());
-        try (GrpcRaftTransport toHangingPeer = new GrpcRaftTransport(Map.of("x", channel(name)),
+        try (GrpcRaftTransport toHangingPeer = transport(Map.of("x", () -> channel(name)),
                 Duration.ofMillis(50))) {
             CompletableFuture<RequestVoteResponse> call = toHangingPeer.requestVote("x",
                     RequestVoteRequest.newBuilder().setTerm(1).setCandidateId("a").build());
@@ -160,7 +181,7 @@ class GrpcRaftTransportTest {
 
     @Test
     void callToAPeerThatIsDownFailsUnavailable() {
-        try (GrpcRaftTransport toMissingPeer = new GrpcRaftTransport(Map.of("x", channel("no-such-server")),
+        try (GrpcRaftTransport toMissingPeer = transport(Map.of("x", () -> channel("no-such-server")),
                 CALL_TIMEOUT)) {
             CompletableFuture<RequestVoteResponse> call = toMissingPeer.requestVote("x",
                     RequestVoteRequest.newBuilder().setTerm(1).setCandidateId("a").build());
@@ -176,5 +197,106 @@ class GrpcRaftTransportTest {
 
         ExecutionException e = assertThrows(ExecutionException.class, () -> await(call));
         assertInstanceOf(IllegalArgumentException.class, e.getCause());
+    }
+
+    @Test
+    void peerThatKeepsFailingGetsANewChannelOnceReconnectAfterHasPassed() throws Exception {
+        // As on Kubernetes after a pod is recreated: the first channel is stuck on an address
+        // nobody listens on any more; a new channel would find the peer under its new address.
+        List<ManagedChannel> made = new ArrayList<>();
+        Supplier<ManagedChannel> factory = () -> {
+            ManagedChannel channel = channel(made.isEmpty() ? "old-address" : nodeBServer);
+            made.add(channel);
+            return channel;
+        };
+        try (GrpcRaftTransport toRestartedPeer = transport(Map.of("b", factory), CALL_TIMEOUT)) {
+            clockAt(0);
+            assertEquals(Status.Code.UNAVAILABLE, failureCode(toRestartedPeer.requestVote("b", vote())));
+
+            clockAt(999);
+            assertEquals(Status.Code.UNAVAILABLE, failureCode(toRestartedPeer.requestVote("b", vote())));
+            assertEquals(1, made.size(), "the channel is kept while the peer has failed for less than 1 s");
+
+            clockAt(1000);
+            assertTrue(await(toRestartedPeer.requestVote("b", vote())).getVoteGranted());
+            assertEquals(2, made.size());
+            assertTrue(made.get(0).isShutdown(), "the replaced channel is closed");
+
+            clockAt(5000);
+            assertTrue(await(toRestartedPeer.requestVote("b", vote())).getVoteGranted());
+            assertEquals(2, made.size(), "a peer that answers keeps its channel");
+        }
+        assertTrue(made.get(1).isShutdown(), "close() closes the current channel");
+    }
+
+    @Test
+    void anAnswerRestartsTheCountdown() throws Exception {
+        AtomicBoolean down = new AtomicBoolean(true);
+        String name = InProcessServerBuilder.generateName();
+        servers.add(InProcessServerBuilder.forName(name).addService(new RaftGrpc.RaftImplBase() {
+            @Override
+            public void requestVote(RequestVoteRequest request, StreamObserver<RequestVoteResponse> responses) {
+                if (down.get()) {
+                    responses.onError(Status.UNAVAILABLE.asRuntimeException());
+                } else {
+                    responses.onNext(RequestVoteResponse.newBuilder().setTerm(1).build());
+                    responses.onCompleted();
+                }
+            }
+        }).build().start());
+        List<ManagedChannel> made = new ArrayList<>();
+        Supplier<ManagedChannel> factory = () -> {
+            ManagedChannel channel = channel(name);
+            made.add(channel);
+            return channel;
+        };
+        try (GrpcRaftTransport flaky = transport(Map.of("x", factory), CALL_TIMEOUT)) {
+            clockAt(0);
+            assertEquals(Status.Code.UNAVAILABLE, failureCode(flaky.requestVote("x", vote())));
+            down.set(false);
+            clockAt(500);
+            await(flaky.requestVote("x", vote()));
+            down.set(true);
+            clockAt(1200);
+            assertEquals(Status.Code.UNAVAILABLE, failureCode(flaky.requestVote("x", vote())));
+
+            clockAt(1300);
+            assertEquals(Status.Code.UNAVAILABLE, failureCode(flaky.requestVote("x", vote())));
+            assertEquals(1, made.size(), "failing since 1200 ms, not since 0");
+
+            clockAt(2200);
+            assertEquals(Status.Code.UNAVAILABLE, failureCode(flaky.requestVote("x", vote())));
+            assertEquals(2, made.size());
+        }
+    }
+
+    @Test
+    void otherErrorsDoNotReplaceTheChannel() throws Exception {
+        String name = InProcessServerBuilder.generateName();
+        servers.add(InProcessServerBuilder.forName(name).addService(new RaftGrpc.RaftImplBase() {
+            @Override
+            public void requestVote(RequestVoteRequest request, StreamObserver<RequestVoteResponse> responses) {
+                responses.onError(Status.INVALID_ARGUMENT.asRuntimeException()); // the peer is up
+            }
+        }).build().start());
+        List<ManagedChannel> made = new ArrayList<>();
+        Supplier<ManagedChannel> factory = () -> {
+            ManagedChannel channel = channel(name);
+            made.add(channel);
+            return channel;
+        };
+        try (GrpcRaftTransport toPeer = transport(Map.of("x", factory), CALL_TIMEOUT)) {
+            clockAt(0);
+            assertEquals(Status.Code.INVALID_ARGUMENT, failureCode(toPeer.requestVote("x", vote())));
+            clockAt(5000);
+            assertEquals(Status.Code.INVALID_ARGUMENT, failureCode(toPeer.requestVote("x", vote())));
+            assertEquals(1, made.size());
+        }
+    }
+
+    @Test
+    void reconnectAfterMustBePositive() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new GrpcRaftTransport(Map.of(), CALL_TIMEOUT, Duration.ZERO, nanos::get));
     }
 }

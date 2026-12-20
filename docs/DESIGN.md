@@ -630,7 +630,7 @@ Each step is a branch `milestone-5/<step-name>` and a pull request.
 | # | Branch | What | Main tests and checks |
 |---|---|---|---|
 | 1 | `k8s-config` (done) | `RAFTKV_PEERS` may include this node; the readiness health service `raftkv-quorum`, driven by the node's status | unit tests: own entry ignored, other invalid lists still refused; readiness follows becoming leader, learning the leader, losing it, stopping; the server end to end (health over real gRPC); **mutation: readiness that ignores the leader's term must fail a test** |
-| 2 | `k8s-manifests` | `deploy/k8s/` (StatefulSet, the two Services, PDB, hardening), the kind config, the set-up script | `kubectl kustomize` renders in CI; by hand on kind: all pods ready, a write through the leader, the leader pod deleted, the write read on the new leader, all pods restarted and the write still there |
+| 2 | `k8s-manifests` (done) | `deploy/k8s/` (StatefulSet, the two Services, PDB, hardening), the kind config, the set-up script | `kubectl kustomize` renders in CI; by hand on kind: all pods ready, a write through the leader, the leader pod deleted, the write read on the new leader, all pods restarted and the write still there |
 | 3 | `k8s-e2e` | `KubernetesIT` (profile `k8s`): the rounds of §6.2 | every round checked as in §6.2; **mutation: Get served locally on a node that believes it leads must make a round fail** (as in milestone 4) |
 | 4 | `k8s-run` | CI job for kind, README ("Run on Kubernetes"), DESIGN, `docs/milestone-5-explained.sr.md`, CV bullet | the Kubernetes suite N times in a row without a failure, locally and on CI |
 
@@ -654,6 +654,70 @@ As built (step 1):
   | the listener is not told when the node stops | 2 tests fail (`RaftNodeTest`) |
   | liveness stays `SERVING` after a stop | 1 test fails |
   | every publish reported, changed or not | 3 tests fail |
+
+As built (step 2):
+
+- **`deploy/k8s/`** (kustomize, namespace `raftkv`):
+  - `statefulset.yaml`: 3 replicas, `podManagementPolicy: Parallel`, rolling updates one pod at a time. The node ID is the pod name (downward API); every pod gets the same `RAFTKV_PEERS` (`raftkv-N=raftkv-N.raftkv-peers:50052`). One 1 Gi PVC per pod at `/var/lib/raftkv`.
+  - Probes, all over gRPC on port 50051: startup (`""`, every 2 s, up to 2 min), liveness (`""`, every 10 s, 3 failures), readiness (`raftkv-quorum`, every 2 s, 2 failures).
+  - Resources: requests 100m CPU and 384 Mi, limits 1 CPU and 384 Mi (the JVM takes 75 % for its heap). Measured: about 70–120 MB per pod.
+  - Hardening: non-root (UID 10001), read-only root file system (an `emptyDir` for `/tmp`), all capabilities dropped, no privilege escalation, seccomp `RuntimeDefault`, `fsGroup`, no service-account token, no service links.
+  - **Required pod anti-affinity** on the node name: one Raft member per Kubernetes node, so losing a node costs one member. This goes beyond the plan; it is also what makes the drain round of step 3 meaningful.
+  - `namespace.yaml`: the namespace **enforces the "restricted" Pod Security Standard**, so the API server itself refuses a pod that loses the hardening. Also beyond the plan.
+  - `services.yaml`: `raftkv-peers` (headless, `publishNotReadyAddresses`, ports 50052 and 50051) and `raftkv` (ClusterIP, client port 50051). `pdb.yaml`: `maxUnavailable: 1`.
+- **`Dockerfile`**: the `raftkv` user now has a fixed UID and GID (10001), and `USER` is numeric, so Kubernetes can check `runAsNonRoot`.
+- **`deploy/kind/`**: `kind-config.yaml` (1 control plane, 3 workers) and `up.sh`. The script creates the cluster if needed, builds and loads the image, applies the manifests and waits for the rollout; `RESTART=1` also restarts the pods after a rebuild.
+- **CI**: the `build` job renders the manifests with `kubectl kustomize`.
+
+**Found on kind and fixed: a restarted peer was not reached for 13 s to several minutes.** On Kubernetes a recreated pod comes back under the same name with a new IP address, and while the old pod shuts down the name briefly does not resolve at all.
+
+- The first manual checks passed, but a restarted pod heard the leader only after 13–27 s.
+- During a rolling restart it was much worse: one pod waited 7 minutes and another 100 s, and the rollout stopped (the next pod is replaced only once the previous one is ready).
+- The node's own DNS lookups returned the new address within about 3 s, and TCP to it worked.
+
+**What gRPC's own trace showed** (`io.grpc.ChannelLogger` at `FINEST`, with the failure cause added to the debug log for the experiment; neither is committed):
+
+1. When the name stopped resolving, `pick_first` dropped its subchannel. A new subchannel for the new address was created and was `READY` within about 4 s.
+2. The subchannel for the **old address** kept trying to connect. It was revived by the `resetConnectBackoff` after every failed call.
+3. Each of its failures put the channel back into `TRANSIENT_FAILURE`, so every call failed at once with the old address's error (`connection timed out after 250 ms: …/<old IP>`), for minutes.
+
+In addition, gRPC's DNS resolver does not look a name up again within 30 s: it reads the **system** property `networkaddress.cache.ttl`, not the security property that `RaftKvServer` sets. That explains the 13–27 s.
+
+Setting that system property to 0 was tried first and made things worse: a lookup on every failed heartbeat means more resolution errors, which trigger step 1 above.
+
+**The fix** (`GrpcRaftTransport`) depends on nothing inside gRPC. Per peer, it remembers since when calls have been failing (`UNAVAILABLE` or `DEADLINE_EXCEEDED`; any answer resets it). A call to a peer that has failed for at least `RECONNECT_AFTER` = 1 s first closes the channel and opens a new one, which looks the name up afresh and has no state left from the old address. Channels come from a factory and time from an injected clock, so the tests are deterministic. `resetConnectBackoff` stays for the first second, as in milestone 4.
+
+**Tests** (+4, in `GrpcRaftTransportTest`; the existing tests now pass channel factories):
+
+- a channel stuck on an address nobody listens on is kept at 999 ms and replaced at 1000 ms; the replaced channel is closed, and a peer that answers keeps its channel;
+- an answer restarts the countdown;
+- other errors (the peer is up and answers with an error) never replace the channel;
+- `reconnectAfter` must be positive.
+
+**Mutation checks** (not committed):
+
+| Mutation | Result |
+|---|---|
+| the channel is never replaced | 2 tests fail |
+| replaced after the first failure (no waiting) | 2 tests fail |
+| an answer does not reset the countdown | 2 tests fail |
+| every failure restarts the countdown (a peer failing every heartbeat would never be reconnected) | 2 tests fail |
+| any error counts as a failure | 1 test fails |
+
+**Manual checks on kind** (`up.sh`, then by hand with `grpcurl` and `kubectl`):
+
+- All 3 pods ready, each on its own worker. Followers answer `FAILED_PRECONDITION` with `raftkv-leader-id: raftkv-N`.
+- A write through the leader. After the leader pod was deleted, the new leader served it, and the restarted pod loaded its term and vote from the volume. All pods deleted at once: a new leader in a higher term, and both writes still there.
+
+  | | Before the fix | After the fix |
+  |---|---|---|
+  | Restarted pod hears the leader | 13–27 s; minutes during rolling restarts | 0.01–0.36 s (5 follower and 3 leader deletions) |
+  | `kubectl rollout restart`, all 3 pods | 65 s, or stuck | 13 s and 17 s |
+
+- No readiness failure while the cluster was idle (90 s watched).
+- Readiness is `NOT_SERVING` for about 1–2 s after a pod starts, until it hears the leader. That is expected and is what holds a rolling update back.
+
+**Resources**: on Docker Desktop with about 2.8 GB, the 4 kind nodes use about 1.6 GB including the 3 pods. Other containers had to be stopped for the cluster to fit.
 
 **Stop and ask** (on top of the milestone-3 and milestone-4 rules): a Raft rule would have to change; the checker calls a history from Kubernetes non-linearizable; an acknowledged write is missing after the all-pods restart; readiness flaps while the cluster is healthy; a Kubernetes round is flaky; a fault does not take effect as intended.
 

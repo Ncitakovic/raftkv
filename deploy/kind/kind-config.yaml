@@ -1,0 +1,10 @@
+# A local Kubernetes cluster for RaftKV: one control plane and three workers, so each Raft pod
+# runs on its own node (the StatefulSet requires that) and a node can be drained.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: raftkv
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+  - role: worker

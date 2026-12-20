@@ -161,7 +161,8 @@ public final class RaftKvServer {
      * default the JVM remembers a failed lookup for 10 s, so the leader could not reach a restarted
      * peer for up to 10 s. The peer would then time out and start a needless election. With caching
      * off, every reconnect looks the name up again. Lookups happen only when a channel connects, so
-     * this costs little.
+     * this costs little. (gRPC's resolver keeps a 30 s cache of its own; a peer that stays
+     * unreachable gets a new channel instead, see {@link GrpcRaftTransport}.)
      */
     private static void disableDnsCaching() {
         java.security.Security.setProperty("networkaddress.cache.ttl", "0");

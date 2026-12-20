@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: raftkv
+  labels:
+    # The API server refuses any pod in this namespace that breaks the "restricted" Pod Security
+    # Standard (root user, privilege escalation, extra capabilities, no seccomp profile).
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
