@@ -1,0 +1,12 @@
+# A drain or other voluntary eviction may take down at most one pod at a time: two of three must stay,
+# or the cluster loses its quorum. "Down" counts every pod that is not ready, so the next eviction
+# also waits until the evicted pod is back in the quorum.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: raftkv
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: node

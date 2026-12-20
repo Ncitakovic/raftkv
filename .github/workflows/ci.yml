@@ -27,6 +27,8 @@ jobs:
         run: ./mvnw -B verify
       - name: Build Docker image
         run: docker build -t raftkv:ci .
+      - name: Render the Kubernetes manifests
+        run: kubectl kustomize deploy/k8s > /dev/null
 
   # The Docker chaos suite (DockerChaosIT, Maven profile "chaos"): a 3-node cluster in containers
   # under kill, pause and network faults; every round's client history must be linearizable.

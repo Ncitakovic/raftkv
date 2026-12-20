@@ -128,6 +128,23 @@ CI runs the suite once on every push and pull request (job `chaos`). For a longe
 
 A walk-through of milestone 4 in Serbian: [docs/milestone-4-explained.sr.md](docs/milestone-4-explained.sr.md).
 
+## Run on Kubernetes (kind)
+
+[`deploy/k8s`](deploy/k8s) runs the 3-node cluster as a StatefulSet (one pod per Kubernetes node, a volume per pod, gRPC liveness and readiness probes, a PodDisruptionBudget, the "restricted" Pod Security Standard). [`deploy/kind/up.sh`](deploy/kind/up.sh) creates a local [kind](https://kind.sigs.k8s.io/) cluster (1 control plane, 3 workers), builds the image, loads it and waits until all pods are ready:
+
+```bash
+deploy/kind/up.sh
+kubectl -n raftkv get pods -o wide          # raftkv-0, -1, -2, each on its own node
+
+kubectl -n raftkv port-forward pod/raftkv-0 50051:50051 &
+grpcurl -plaintext -d '{"key":"x","value":"MQ=="}' localhost:50051 raftkv.v1.KeyValue/Put
+#   a follower answers FailedPrecondition with raftkv-leader-id: raftkv-N; ask raftkv-N instead
+
+kind delete cluster --name raftkv           # remove everything
+```
+
+Pods are ready only while they belong to a quorum (they lead or know the leader of their term), so `kubectl rollout restart statefulset/raftkv` replaces one pod at a time and waits until each has rejoined. Details: [DESIGN §6](docs/DESIGN.md).
+
 ## Architecture
 
 ```
@@ -159,7 +176,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
-| 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | 🔨 In progress (step 1 of 4 done) |
+| 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | 🔨 In progress (step 2 of 4 done) |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
 
 ## License

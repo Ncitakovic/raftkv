@@ -1,0 +1,18 @@
+# RaftKV on Kubernetes: a 3-node Raft cluster as a StatefulSet.
+#
+#   kubectl apply -k deploy/k8s
+#
+# The image is raftkv:local, built and loaded into kind by deploy/kind/up.sh. For another cluster,
+# push the image somewhere the cluster can pull from and set it here (`images:`).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: raftkv
+labels:
+  - pairs:
+      app.kubernetes.io/name: raftkv
+    includeSelectors: true
+resources:
+  - namespace.yaml
+  - services.yaml
+  - statefulset.yaml
+  - pdb.yaml

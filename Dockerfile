@@ -10,10 +10,12 @@ RUN mvn -B -q package -DskipTests
 
 # ---- runtime ----
 FROM eclipse-temurin:21-jre
-# Run as an unprivileged user; the data directory is the only writable path.
-RUN groupadd --system raftkv && useradd --system --gid raftkv --no-create-home raftkv \
+# Run as an unprivileged user; the data directory is the only writable path. The user ID is fixed and
+# given as a number, so Kubernetes can check runAsNonRoot without knowing the user name.
+RUN groupadd --system --gid 10001 raftkv \
+    && useradd --system --uid 10001 --gid raftkv --no-create-home raftkv \
     && mkdir -p /var/lib/raftkv && chown raftkv:raftkv /var/lib/raftkv
-USER raftkv
+USER 10001:10001
 WORKDIR /app
 COPY --from=build /src/target/raftkv.jar /app/raftkv.jar
 
