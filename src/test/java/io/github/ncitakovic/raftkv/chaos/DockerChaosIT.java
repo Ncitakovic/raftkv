@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import io.github.ncitakovic.raftkv.chaos.ChaosChecks.Workload;
 import io.github.ncitakovic.raftkv.chaos.ChaosClient.Outcome;
 import io.github.ncitakovic.raftkv.history.History;
 import io.github.ncitakovic.raftkv.history.LinearizabilityChecker;
@@ -24,7 +25,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -112,10 +112,7 @@ class DockerChaosIT {
     void historyStaysLinearizableUnderFault(Fault fault, Target target) throws Exception {
         String round = fault + "-" + target;
         History history = ChaosClient.monotonicHistory();
-        Map<String, AtomicInteger> attempts = new HashMap<>();
-        for (int k = 0; k < KEYS; k++) {
-            attempts.put(key(round, k), new AtomicInteger());
-        }
+        Workload workload = new Workload(round, KEYS, ATTEMPTS_PER_KEY, THINK_MS, PINNED_THINK_MS);
         AtomicBoolean stop = new AtomicBoolean();
         ExecutorService pool = Executors.newFixedThreadPool(CLIENTS + 3);
         String victim = null;
@@ -128,7 +125,7 @@ class DockerChaosIT {
                 ChaosClient client = new ChaosClient(round + "-c" + i, cluster.channels(), history, DEADLINE, 5,
                         Duration.ofMillis(100), DockerChaosIT::pause);
                 Random random = new Random(i);
-                clients.add(pool.submit(() -> work(client, random, round, attempts, stop)));
+                clients.add(pool.submit(() -> workload.work(client, random, stop)));
             }
             // One pinned reader per node: it reads from that node only, whatever the answer. If a cut-off
             // leader still answered reads (without confirming it leads), its reader would see stale values.
@@ -136,7 +133,7 @@ class DockerChaosIT {
                 ChaosClient pinned = ChaosClient.pinned(round + "-pinned-" + id, id, cluster.channels().get(id),
                         history, DEADLINE, DockerChaosIT::pause);
                 Random random = new Random(id.hashCode());
-                clients.add(pool.submit(() -> readPinned(pinned, random, round, stop)));
+                clients.add(pool.submit(() -> workload.readPinned(pinned, random, stop)));
             }
 
             pause(FAULT_AT_MS);
@@ -186,50 +183,20 @@ class DockerChaosIT {
                 Duration.ofMillis(200), DockerChaosIT::pause);
         Map<String, String> finalValues = new HashMap<>();
         for (int k = 0; k < KEYS; k++) {
-            ChaosClient.Result read = reader.get(key(round, k));
+            ChaosClient.Result read = reader.get(workload.key(k));
             assertEquals(Outcome.OK, read.outcome(), () -> "final read failed; " + cluster.tailOfLogs(30));
-            finalValues.put(key(round, k), read.value());
+            finalValues.put(workload.key(k), read.value());
         }
 
         List<Operation> ops = history.operations();
         Result result = LinearizabilityChecker.check(ops);
         assertTrue(result.linearizable(), () -> round + ": " + result);
-        assertAcknowledgedWritesReadable(ops, finalValues);
+        ChaosChecks.assertAcknowledgedWritesReadable(ops, finalValues);
         long acked = ops.stream().filter(op -> op.kind() == Kind.WRITE && op.outcome() == Operation.Outcome.OK).count();
         assertTrue(acked >= 20, () -> round + ": vacuous history, only " + acked + " acknowledged writes");
         assertLogsAgree();
 
         REPORT.add(round + " (hit " + hit + "): " + measure(ops, faultStart, faultEnd));
-    }
-
-    /** A pinned reader's loop: a read of a random key every {@value #PINNED_THINK_MS} ms. */
-    private static void readPinned(ChaosClient client, Random random, String round, AtomicBoolean stop) {
-        while (!stop.get()) {
-            client.get(key(round, random.nextInt(KEYS)));
-            pause(PINNED_THINK_MS);
-        }
-    }
-
-    /** One client's loop: half reads, half writes, on keys that still have attempts left. */
-    private static void work(ChaosClient client, Random random, String round, Map<String, AtomicInteger> attempts,
-            AtomicBoolean stop) {
-        while (!stop.get()) {
-            String key = key(round, random.nextInt(KEYS));
-            if (attempts.get(key).incrementAndGet() > ATTEMPTS_PER_KEY) {
-                if (attempts.values().stream().allMatch(a -> a.get() > ATTEMPTS_PER_KEY)) {
-                    return;
-                }
-                continue;
-            }
-            ChaosClient.Result result = random.nextBoolean() ? client.get(key) : client.put(key);
-            // A retried operation used more attempts than counted above; count them too.
-            attempts.get(key).addAndGet(result.attempts() - 1);
-            pause(THINK_MS);
-        }
-    }
-
-    private static String key(String round, int k) {
-        return round + "-k" + k;
     }
 
     private static void inject(Fault fault, String id) {
@@ -245,34 +212,6 @@ class DockerChaosIT {
             case KILL -> cluster.restart(id);
             case PAUSE -> cluster.unpause(id);
             case DISCONNECT -> cluster.reconnect(id);
-        }
-    }
-
-    /**
-     * Every acknowledged write is readable at the end: the final value of its key is that write, or a
-     * write that may have taken effect after it (one not finished before it was called). No deletes
-     * are used, so "absent" is allowed only if no write to the key was acknowledged.
-     */
-    private static void assertAcknowledgedWritesReadable(List<Operation> ops, Map<String, String> finalValues) {
-        Map<String, Operation> writeOf = new HashMap<>();
-        for (Operation op : ops) {
-            if (op.kind() == Kind.WRITE) {
-                writeOf.put(op.value(), op);
-            }
-        }
-        for (Operation acked : ops) {
-            if (acked.kind() != Kind.WRITE || acked.outcome() != Operation.Outcome.OK) {
-                continue;
-            }
-            String value = finalValues.get(acked.key());
-            if (value == null) {
-                fail("acknowledged write " + acked + " is lost: the final read of " + acked.key() + " is absent");
-            }
-            Operation last = writeOf.get(value);
-            if (last.returnSeq() < acked.callSeq()) {
-                fail("acknowledged write " + acked + " is lost: the final read returns " + last
-                        + ", which finished before it was called");
-            }
         }
     }
 
@@ -305,17 +244,10 @@ class DockerChaosIT {
      * electing a new one by the time the call returns. Also reported: the longest stretch of the round.
      */
     private static String measure(List<Operation> ops, long faultStart, long faultEnd) {
-        List<Long> acks = ops.stream()
-                .filter(op -> op.kind() == Kind.WRITE && op.outcome() == Operation.Outcome.OK)
-                .map(Operation::returnTime)
-                .sorted()
-                .toList();
+        List<Long> acks = ChaosChecks.writeAcks(ops);
         long lastBefore = acks.stream().filter(t -> t < faultStart).reduce((x, y) -> y).orElse(faultStart);
         Optional<Long> firstAfter = acks.stream().filter(t -> t > faultEnd).findFirst();
-        long longestGap = 0;
-        for (int i = 1; i < acks.size(); i++) {
-            longestGap = Math.max(longestGap, acks.get(i) - acks.get(i - 1));
-        }
+        long longestGap = ChaosChecks.longestGap(acks);
         return "no acknowledged write for " + firstAfter.map(t -> (t - lastBefore) + " ms").orElse("the rest of the round")
                 + " across the fault (the Docker call took " + (faultEnd - faultStart) + " ms); longest stretch in the round "
                 + longestGap + " ms; acknowledged writes " + acks.size();
@@ -335,11 +267,6 @@ class DockerChaosIT {
 
     /** All real-time waiting of the chaos tests. */
     static void pause(long ms) {
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("interrupted", e);
-        }
+        ChaosChecks.pause(ms);
     }
 }
