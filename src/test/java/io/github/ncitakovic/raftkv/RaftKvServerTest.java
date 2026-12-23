@@ -3,6 +3,7 @@ package io.github.ncitakovic.raftkv;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.protobuf.ByteString;
@@ -11,6 +12,9 @@ import io.github.ncitakovic.raftkv.api.v1.GetRequest;
 import io.github.ncitakovic.raftkv.api.v1.GetResponse;
 import io.github.ncitakovic.raftkv.api.v1.KeyValueGrpc;
 import io.github.ncitakovic.raftkv.api.v1.PutRequest;
+import io.github.ncitakovic.raftkv.log.RaftLog;
+import io.github.ncitakovic.raftkv.log.Snapshot;
+import io.github.ncitakovic.raftkv.log.SnapshotFile;
 import io.github.ncitakovic.raftkv.raft.ClusterConfig;
 import io.github.ncitakovic.raftkv.server.HealthReporter;
 import io.grpc.ManagedChannel;
@@ -82,6 +86,49 @@ class RaftKvServerTest {
             channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
             second.stop();
         }
+    }
+
+    @Test
+    void withSnapshotsTheDataSurvivesARestartFromSnapshotAndLog() throws Exception {
+        RaftKvServer first = new RaftKvServer(0, dataDir, SINGLE, 5);
+        first.start();
+        ManagedChannel channel = channel(first);
+        try {
+            for (int i = 0; i < 23; i++) {
+                client(channel).put(put("k" + i, "v" + i));
+            }
+            client(channel).put(put("k3", "changed"));
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            first.stop(); // waits for a snapshot being written
+        }
+        Snapshot snapshot = SnapshotFile.load(dataDir).orElseThrow();
+        assertTrue(snapshot.lastIncludedIndex() >= 5, snapshot.toString());
+
+        RaftKvServer second = new RaftKvServer(0, dataDir, SINGLE, 5);
+        second.start();
+        channel = channel(second);
+        try {
+            for (int i = 0; i < 23; i++) {
+                String expected = i == 3 ? "changed" : "v" + i;
+                GetResponse get = client(channel).get(GetRequest.newBuilder().setKey("k" + i).build());
+                assertEquals(expected, get.getValue().toStringUtf8(), "k" + i);
+            }
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            second.stop();
+        }
+        try (RaftLog log = RaftLog.open(dataDir.resolve("raft-log"))) {
+            assertTrue(log.baseIndex() >= snapshot.lastIncludedIndex(), "the log was compacted on restart at the latest");
+        }
+    }
+
+    @Test
+    void snapshotThresholdFromTheEnvironment() {
+        assertEquals(0, RaftKvServer.snapshotThreshold("0"));
+        assertEquals(10_000, RaftKvServer.snapshotThreshold(" 10000 "));
+        assertThrows(IllegalArgumentException.class, () -> RaftKvServer.snapshotThreshold("-1"));
+        assertThrows(IllegalArgumentException.class, () -> RaftKvServer.snapshotThreshold("lots"));
     }
 
     @Test

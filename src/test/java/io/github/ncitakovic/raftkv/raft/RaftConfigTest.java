@@ -14,6 +14,15 @@ class RaftConfigTest {
         assertEquals(Duration.ofMillis(150), config.electionTimeoutMin());
         assertEquals(Duration.ofMillis(300), config.electionTimeoutMax());
         assertEquals(Duration.ofMillis(50), config.heartbeatInterval());
+        assertEquals(0, config.snapshotThreshold(), "no snapshots unless asked for");
+    }
+
+    @Test
+    void snapshotThresholdCanBeSetButNotNegative() {
+        RaftConfig config = RaftConfig.defaults().withSnapshotThreshold(100);
+        assertEquals(100, config.snapshotThreshold());
+        assertEquals(RaftConfig.defaults().heartbeatInterval(), config.heartbeatInterval());
+        assertThrows(IllegalArgumentException.class, () -> RaftConfig.defaults().withSnapshotThreshold(-1));
     }
 
     @Test

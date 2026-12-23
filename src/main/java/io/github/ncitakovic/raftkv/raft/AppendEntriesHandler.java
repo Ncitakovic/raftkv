@@ -30,6 +30,12 @@ import java.util.Objects;
  *       entry after it may still be a stale leftover, so it is never marked committed here.
  * </ol>
  *
+ * <p><b>Snapshots.</b> Entries up to this log's base are deleted because a snapshot covers them.
+ * They were committed, so they match every leader's log: a request that starts below the base is
+ * checked from the base on, and the entries it carries up to the base are skipped. A leader whose
+ * entry at the base has a different term contradicts a committed entry, which is a bug
+ * ({@link IllegalStateException}, as below).
+ *
  * <p>A malformed request (an entry without a valid type or term, terms going down, or a
  * {@code prev_log_term} for index 0) is rejected without touching the log.
  *
@@ -69,12 +75,33 @@ final class AppendEntriesHandler {
             return rejected(0, commitIndex);
         }
 
+        long originalPrevIndex = prevIndex;
+        int originalCount = entries.size();
+        long base = log.baseIndex();
+        if (prevIndex < base) {
+            // 0) Everything up to the base is committed and matches the leader: start the check there.
+            int covered = (int) Math.min(entries.size(), base - prevIndex);
+            LogEntry last = covered > 0 ? entries.get(covered - 1) : null;
+            if (last != null && last.index() == base && last.term() != log.baseTerm()) {
+                throw new IllegalStateException("Leader " + request.getLeaderId() + " has term "
+                        + last.term() + " at index " + base + ", but the snapshot there has term "
+                        + log.baseTerm());
+            }
+            entries = entries.subList(covered, entries.size());
+            prevIndex = base;
+            prevTerm = log.baseTerm();
+        }
+
         // 1) Consistency check.
         if (prevIndex > log.lastIndex()) {
             return rejected(log.lastIndex() + 1, commitIndex);
         }
         long myPrevTerm = log.termAt(prevIndex);
         if (myPrevTerm != prevTerm) {
+            if (prevIndex == base && base > 0) {
+                throw new IllegalStateException("Leader " + request.getLeaderId() + " has term " + prevTerm
+                        + " at index " + base + ", but the snapshot there has term " + myPrevTerm);
+            }
             return rejected(firstIndexOfTerm(prevIndex, myPrevTerm), commitIndex);
         }
 
@@ -99,7 +126,7 @@ final class AppendEntriesHandler {
         log.append(entries.subList(firstNew, entries.size()));
 
         // 4) Only entries verified against the leader may be marked committed.
-        long matchIndex = prevIndex + entries.size();
+        long matchIndex = originalPrevIndex + originalCount;
         long newCommit = Math.max(commitIndex, Math.min(request.getLeaderCommit(), matchIndex));
         return new Result(true, matchIndex, 0, newCommit);
     }
@@ -133,7 +160,7 @@ final class AppendEntriesHandler {
     /** The first index of the run of {@code term} entries that ends at {@code index}. */
     private long firstIndexOfTerm(long index, long term) {
         long first = index;
-        while (first > 1 && log.termAt(first - 1) == term) {
+        while (first - 1 > log.baseIndex() && log.termAt(first - 1) == term) {
             first--;
         }
         return first;

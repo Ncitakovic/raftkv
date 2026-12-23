@@ -6,6 +6,7 @@ import io.github.ncitakovic.raftkv.raft.ExecutorScheduler;
 import io.github.ncitakovic.raftkv.raft.PersistentState;
 import io.github.ncitakovic.raftkv.raft.RaftConfig;
 import io.github.ncitakovic.raftkv.raft.RaftNode;
+import io.github.ncitakovic.raftkv.raft.SnapshotStore;
 import io.github.ncitakovic.raftkv.server.GrpcRaftTransport;
 import io.github.ncitakovic.raftkv.server.HealthReporter;
 import io.github.ncitakovic.raftkv.server.KeyValueService;
@@ -22,6 +23,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.SplittableRandom;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,6 +40,8 @@ import org.slf4j.LoggerFactory;
  *       Without it the node is a one-member Raft cluster.
  *   <li>{@code RAFTKV_NODE_ID}: this node's ID (required with {@code RAFTKV_PEERS})
  *   <li>{@code RAFTKV_RAFT_PORT}: node-to-node gRPC port (default 50052)
+ *   <li>{@code RAFTKV_SNAPSHOT_THRESHOLD}: take a snapshot every this many applied entries and delete
+ *       the log entries it covers (default 0 = never)
  * </ul>
  *
  * <p>Every write goes through the Raft log and is acknowledged once a majority stores it; every read
@@ -60,17 +65,30 @@ public final class RaftKvServer {
     private final RaftNode node;
     private final RaftLog raftLog;
     private final ExecutorScheduler scheduler;
+    private final ExecutorService snapshotWriter;
     private final GrpcRaftTransport transport;
 
+    /** A server that never takes snapshots. */
     public RaftKvServer(int port, Path dataDir, ClusterConfig cluster) throws IOException {
+        this(port, dataDir, cluster, 0);
+    }
+
+    /** @param snapshotThreshold see {@link RaftConfig#snapshotThreshold()}; 0 = never */
+    public RaftKvServer(int port, Path dataDir, ClusterConfig cluster, long snapshotThreshold) throws IOException {
         warnAboutMilestoneOneLog(dataDir);
         PersistentState state = PersistentState.open(dataDir);
         this.raftLog = RaftLog.open(dataDir.resolve("raft-log"));
         this.scheduler = ExecutorScheduler.singleThread("raft-" + cluster.nodeId());
+        this.snapshotWriter = Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "snapshot-" + cluster.nodeId());
+            thread.setDaemon(true);
+            return thread;
+        });
         this.transport = GrpcRaftTransport.connect(cluster.peers(), RAFT_RPC_TIMEOUT);
         KvStateMachine stateMachine = new KvStateMachine();
         this.node = new RaftNode(cluster.nodeId(), cluster.peers().keySet(), state, raftLog, stateMachine,
-                transport, scheduler, new SplittableRandom(), RaftConfig.defaults());
+                transport, scheduler, new SplittableRandom(), RaftConfig.defaults().withSnapshotThreshold(snapshotThreshold),
+                SnapshotStore.inDirectory(dataDir), snapshotWriter);
         this.healthReporter = new HealthReporter(health);
         node.setStatusListener(healthReporter);
         this.server = ServerBuilder.forPort(port)
@@ -126,6 +144,12 @@ public final class RaftKvServer {
         if (raftServer.isPresent()) {
             raftServer.get().awaitTermination(5, TimeUnit.SECONDS);
         }
+        // A snapshot being written is finished, so its file is complete; the log is compacted to it
+        // on the next start.
+        snapshotWriter.shutdown();
+        if (!snapshotWriter.awaitTermination(30, TimeUnit.SECONDS)) {
+            log.warn("Snapshot writer did not finish within 30 s");
+        }
         scheduler.close();
         transport.close();
         raftLog.close();
@@ -143,7 +167,8 @@ public final class RaftKvServer {
             log.info("Starting node {} with peers {}", cluster.nodeId(), cluster.peers());
         }
 
-        RaftKvServer node = new RaftKvServer(port, dataDir, cluster);
+        long snapshotThreshold = snapshotThreshold(env("RAFTKV_SNAPSHOT_THRESHOLD", "0"));
+        RaftKvServer node = new RaftKvServer(port, dataDir, cluster, snapshotThreshold);
         node.start();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
@@ -167,6 +192,20 @@ public final class RaftKvServer {
     private static void disableDnsCaching() {
         java.security.Security.setProperty("networkaddress.cache.ttl", "0");
         java.security.Security.setProperty("networkaddress.cache.negative.ttl", "0");
+    }
+
+    /** Parses {@code RAFTKV_SNAPSHOT_THRESHOLD}: a whole number, 0 or more. */
+    static long snapshotThreshold(String value) {
+        long threshold;
+        try {
+            threshold = Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("RAFTKV_SNAPSHOT_THRESHOLD must be a whole number: " + value, e);
+        }
+        if (threshold < 0) {
+            throw new IllegalArgumentException("RAFTKV_SNAPSHOT_THRESHOLD must not be negative: " + value);
+        }
+        return threshold;
     }
 
     private static String env(String name, String fallback) {
