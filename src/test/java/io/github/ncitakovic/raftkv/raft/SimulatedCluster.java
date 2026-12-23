@@ -191,9 +191,22 @@ final class SimulatedCluster implements AutoCloseable {
         List<String> peers = ids.stream().filter(p -> !p.equals(id)).toList();
         // The state machine starts empty on every start and is rebuilt from the log, as in production.
         KvStateMachine stateMachine = new KvStateMachine();
-        StateMachine recording = entry -> {
-            recentlyApplied.add(Map.entry(id, entry));
-            return stateMachine.apply(entry);
+        StateMachine recording = new StateMachine() {
+            @Override
+            public boolean apply(LogEntry entry) {
+                recentlyApplied.add(Map.entry(id, entry));
+                return stateMachine.apply(entry);
+            }
+
+            @Override
+            public SnapshotEncoder snapshot() {
+                return stateMachine.snapshot();
+            }
+
+            @Override
+            public void restore(long lastIncludedIndex, byte[] data) {
+                stateMachine.restore(lastIncludedIndex, data);
+            }
         };
         RaftNode node = new RaftNode(id, peers, state, raftLog, recording, new NodeTransport(id), scheduler,
                 random, config);
