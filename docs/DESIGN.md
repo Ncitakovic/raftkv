@@ -593,7 +593,7 @@ As built (step 6):
 - **The leader hint is only a node ID**, so the test clients need a map from ID to address. `RAFTKV_ADVERTISED_ADDRESS` stays future work (§4.9).
 - **Not covered:** clock jumps, disk faults (torn writes on a real file system, full disk, fsync lying), packet-level faults that need `NET_ADMIN`, more than 5 nodes.
 
-## 6. Milestone 5: Kubernetes (in progress)
+## 6. Milestone 5: Kubernetes (done)
 
 Goal: run the 3-node cluster on Kubernetes as a StatefulSet, keep every guarantee of milestone 4 there (no acknowledged write lost, linearizable histories), and show it under the faults Kubernetes itself causes: deleted pods, rolling updates, node drains, all pods restarted at once.
 
@@ -632,7 +632,7 @@ Each step is a branch `milestone-5/<step-name>` and a pull request.
 | 1 | `k8s-config` (done) | `RAFTKV_PEERS` may include this node; the readiness health service `raftkv-quorum`, driven by the node's status | unit tests: own entry ignored, other invalid lists still refused; readiness follows becoming leader, learning the leader, losing it, stopping; the server end to end (health over real gRPC); **mutation: readiness that ignores the leader's term must fail a test** |
 | 2 | `k8s-manifests` (done) | `deploy/k8s/` (StatefulSet, the two Services, PDB, hardening), the kind config, the set-up script | `kubectl kustomize` renders in CI; by hand on kind: all pods ready, a write through the leader, the leader pod deleted, the write read on the new leader, all pods restarted and the write still there |
 | 3 | `k8s-e2e` (done) | `KubernetesIT` (profile `k8s`): the rounds of §6.2 | every round checked as in §6.2; **mutation: Get served locally on a node that believes it leads must make a round fail** (as in milestone 4) |
-| 4 | `k8s-run` | CI job for kind, README ("Run on Kubernetes"), DESIGN, `docs/milestone-5-explained.sr.md`, CV bullet | the Kubernetes suite N times in a row without a failure, locally and on CI |
+| 4 | `k8s-run` (done) | CI job for kind, README ("Run on Kubernetes"), DESIGN, `docs/milestone-5-explained.sr.md`, CV bullet | the Kubernetes suite N times in a row without a failure, locally and on CI |
 
 As built (step 1):
 
@@ -750,6 +750,33 @@ As built (step 3):
   A deleted or drained leader costs well under a second of writes: the pod stops on `SIGTERM`, and the others elect a new leader after one election timeout. A whole rolling restart costs no more than one leader change. With all pods gone, writes wait until the new pods have started and elected a leader. 240–680 acknowledged writes per round.
 
   "Longest stretch" is the longest time between two acknowledged writes in the round; "until ready" runs from the start of the `kubectl` call until all three pods are ready. The stretch across the call is not a measure of unavailability here: `kubectl delete` and `drain` return only once the pod has gone, while the clients are already writing to the new leader.
+
+As built (step 4):
+
+- **CI job `k8s`** (separate from `build` and `chaos`): downloads kind v0.33.0 and checks it against its published SHA-256, runs `deploy/kind/up.sh` (cluster, image, manifests, rollout), then `KubernetesIT`. *Run workflow* with `k8s_runs: N` runs the suite N times in a row and stops at the first failure. After a failure the job prints the pods, `kubectl describe` and the last 100 log lines of every pod, and keeps the failsafe reports as the artifact `k8s-reports`.
+- **Series**: **10 runs in a row locally, 50 of 50 rounds passed** (Windows, Docker Desktop with about 2.8 GB, a fresh kind cluster); **10 runs in a row on CI, 50 of 50 rounds passed** (`k8s_runs: 10`, run 51385699635; about 81 s per run, plus 2 min 20 s to create the cluster). The local series measured:
+
+  | Round | Longest stretch without an acknowledged write | Until all pods ready |
+  |---|---|---|
+  | `DELETE_LEADER` | 0.38–0.85 s | 4.9–7.0 s |
+  | `DELETE_RANDOM_POD` (the leader 4 times, a follower 6 times) | 0.12–0.54 s | 4.6–6.5 s |
+  | `ROLLING_RESTART` | 0.37–0.78 s | 13.0–16.6 s |
+  | `DRAIN_LEADER_NODE` | 0.34–0.88 s | 10.2–12.8 s |
+  | `DELETE_ALL_PODS` | 4.5–5.7 s | 6.5–7.7 s |
+
+  261–730 acknowledged writes per round. On CI (a GitHub-hosted Linux runner):
+
+  | Round | Longest stretch without an acknowledged write | Until all pods ready |
+  |---|---|---|
+  | `DELETE_LEADER` | 0.25–0.61 s | 4.0–4.9 s |
+  | `DELETE_RANDOM_POD` (the leader 3 times, a follower 7 times) | 0.09–1.0 s | 4.0–4.8 s |
+  | `ROLLING_RESTART` | 0.26–0.66 s | 11.9–12.3 s |
+  | `DRAIN_LEADER_NODE` | 0.26–0.62 s | 9.5–10.9 s |
+  | `DELETE_ALL_PODS` | 3.1–4.6 s | 4.1–5.9 s |
+
+  370–1089 acknowledged writes per round. The 1.0 s is one round in which a follower was deleted; the other nine stayed at or below 0.41 s. The longest stretch can fall anywhere in the round, not only at the fault, and the test does not record where; it was not investigated further, since the numbers are measured, not asserted.
+- **README**: the Kubernetes section has the test suite and the measurements; the status line and the roadmap mark milestone 5 done.
+- **`docs/milestone-5-explained.sr.md`**: the milestone in Serbian, in the same eight sections as milestones 2–4. **`docs/milestone-1-explained.sr.md`** was added too, so every milestone has one.
 
 **Stop and ask** (on top of the milestone-3 and milestone-4 rules): a Raft rule would have to change; the checker calls a history from Kubernetes non-linearizable; an acknowledged write is missing after the all-pods restart; readiness flaps while the cluster is healthy; a Kubernetes round is flaky; a fault does not take effect as intended.
 
