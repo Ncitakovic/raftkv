@@ -631,7 +631,7 @@ Each step is a branch `milestone-5/<step-name>` and a pull request.
 |---|---|---|---|
 | 1 | `k8s-config` (done) | `RAFTKV_PEERS` may include this node; the readiness health service `raftkv-quorum`, driven by the node's status | unit tests: own entry ignored, other invalid lists still refused; readiness follows becoming leader, learning the leader, losing it, stopping; the server end to end (health over real gRPC); **mutation: readiness that ignores the leader's term must fail a test** |
 | 2 | `k8s-manifests` (done) | `deploy/k8s/` (StatefulSet, the two Services, PDB, hardening), the kind config, the set-up script | `kubectl kustomize` renders in CI; by hand on kind: all pods ready, a write through the leader, the leader pod deleted, the write read on the new leader, all pods restarted and the write still there |
-| 3 | `k8s-e2e` | `KubernetesIT` (profile `k8s`): the rounds of §6.2 | every round checked as in §6.2; **mutation: Get served locally on a node that believes it leads must make a round fail** (as in milestone 4) |
+| 3 | `k8s-e2e` (done) | `KubernetesIT` (profile `k8s`): the rounds of §6.2 | every round checked as in §6.2; **mutation: Get served locally on a node that believes it leads must make a round fail** (as in milestone 4) |
 | 4 | `k8s-run` | CI job for kind, README ("Run on Kubernetes"), DESIGN, `docs/milestone-5-explained.sr.md`, CV bullet | the Kubernetes suite N times in a row without a failure, locally and on CI |
 
 As built (step 1):
@@ -718,6 +718,38 @@ Setting that system property to 0 was tried first and made things worse: a looku
 - Readiness is `NOT_SERVING` for about 1–2 s after a pod starts, until it hears the leader. That is expected and is what holds a rolling update back.
 
 **Resources**: on Docker Desktop with about 2.8 GB, the 4 kind nodes use about 1.6 GB including the 3 pods. Other containers had to be stopped for the cluster to fit.
+
+As built (step 3):
+
+- **`KubernetesIT`** (package `chaos`, Maven profile `k8s`) runs against a cluster that already runs `deploy/k8s` (`up.sh`); `-Dk8s.context` picks the kube context (default `kind-raftkv`). Five rounds, in this order, each on fresh keys:
+
+  | Round | Fault | Took effect when |
+  |---|---|---|
+  | `DELETE_LEADER` | `kubectl delete pod` of the leader | another pod leads; the pod comes back as a new pod (new UID) |
+  | `DELETE_RANDOM_POD` | the same for a random pod (seeded) | the pod is new; if it led, another pod leads |
+  | `ROLLING_RESTART` | `kubectl rollout restart`, then `rollout status` | all three pods are new |
+  | `DRAIN_LEADER_NODE` | `kubectl drain` of the leader pod's node, held 5 s, then `uncordon` | another pod leads; the evicted pod is not running during the drain; it comes back on the **same** node (its volume is local there) |
+  | `DELETE_ALL_PODS` | every pod deleted at once | all three pods are new; **every key of the four earlier rounds still reads as it did at the end of its round** |
+
+  In each: 4 clients that follow the leader and one pinned reader per pod for 3 s, the fault, until all pods are ready again and 5 s more, then a final read of every key. Checked as planned: linearizable history, every acknowledged write readable, at least 20 acknowledged writes, identical Raft logs once quiet; and, beyond the plan, **a write acknowledged after the cluster was whole again**, so a round whose clients ran out of work during the fault cannot pass by doing nothing. 64 keys (24 in `DockerChaosIT`): these rounds last longer, and a key must stay below the checker's 100 operations.
+- **`KubeCluster`** drives `kubectl`. Each pod is reached through its own `kubectl port-forward` on a fixed local port. A forward is tied to one pod, and a recreated pod is a new pod under the same name, so a supervisor thread compares every 300 ms each forward with the pod of that name (by UID). It replaces the forward once the new pod runs, starts again any forward that exits, and resets the reconnect backoff of a failed channel. Pod states come from one `kubectl get pods` with a JSONPath template (no double quotes in it: Java on Windows hands them to `kubectl` unescaped).
+- **Raft logs** are copied with `kubectl exec <pod> -- cat`, byte for byte, instead of `kubectl cp`. `kubectl cp` needs `tar` in the image and takes a `C:` path for a pod name.
+- **Shared with `DockerChaosIT`**: the clients' loops, the lost-write check and the only real-time wait moved to `ChaosChecks`; `DockerChaosIT` behaves as before.
+- **Found while building it: data outlives a run.** Unlike the Docker cluster, the Kubernetes cluster and its volumes stay between runs, so a second run with the same key and value names read values from the first. The checker rightly called that non-linearizable: a value was read before this run had written it. Every key and value now starts with a run ID (the start time in base 36).
+- **Mutation check** (not committed): Get served locally on a node that believes it leads, without ReadIndex. **Caught in 3 of 3 runs, always in `DELETE_ALL_PODS`**, "NOT linearizable". After every pod restarted, the new leader answered before applying its log: a read returned "absent" for a key whose write had been acknowledged before the restart. The single-pod rounds did not catch it: the new leader there has usually applied everything by the time a client reaches it. The plan asked for a failing round; there is one, but only in this round, which is the expected kind of stale read on Kubernetes (no partitions, unlike milestone 4).
+- **Measured** on kind (Docker Desktop, about 2.8 GB; through `kubectl port-forward`), three clean runs:
+
+  | Round | Longest stretch without an acknowledged write | Until all pods ready |
+  |---|---|---|
+  | `DELETE_LEADER` | 326–735 ms | 6.3–6.7 s |
+  | `DELETE_RANDOM_POD` (a follower twice, the leader once) | 160–381 ms | 5.6–6.7 s |
+  | `ROLLING_RESTART` | 509–626 ms | 14.4–17.9 s (the whole rollout) |
+  | `DRAIN_LEADER_NODE` | 335–751 ms | 10.9–12.5 s (5 s of it the hold) |
+  | `DELETE_ALL_PODS` | 5.3–6.6 s | 6.8–8.6 s |
+
+  A deleted or drained leader costs well under a second of writes: the pod stops on `SIGTERM`, and the others elect a new leader after one election timeout. A whole rolling restart costs no more than one leader change. With all pods gone, writes wait until the new pods have started and elected a leader. 240–680 acknowledged writes per round.
+
+  "Longest stretch" is the longest time between two acknowledged writes in the round; "until ready" runs from the start of the `kubectl` call until all three pods are ready. The stretch across the call is not a measure of unavailability here: `kubectl delete` and `drain` return only once the pod has gone, while the clients are already writing to the new leader.
 
 **Stop and ask** (on top of the milestone-3 and milestone-4 rules): a Raft rule would have to change; the checker calls a history from Kubernetes non-linearizable; an acknowledged write is missing after the all-pods restart; readiness flaps while the cluster is healthy; a Kubernetes round is flaky; a fault does not take effect as intended.
 

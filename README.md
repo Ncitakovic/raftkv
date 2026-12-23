@@ -145,6 +145,12 @@ kind delete cluster --name raftkv           # remove everything
 
 Pods are ready only while they belong to a quorum (they lead or know the leader of their term), so `kubectl rollout restart statefulset/raftkv` replaces one pod at a time and waits until each has rejoined. Details: [DESIGN §6](docs/DESIGN.md).
 
+The Kubernetes test suite runs against that cluster: five rounds (the leader pod deleted, a random pod deleted, a rolling restart, the leader's node drained, all pods deleted at once), each with concurrent clients whose history must be linearizable, no acknowledged write lost and identical Raft logs at the end:
+
+```bash
+./mvnw verify -Pk8s -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false   # needs kubectl and the cluster above
+```
+
 ## Architecture
 
 ```
@@ -176,7 +182,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 2 | Leader election: terms, `RequestVote`, randomized election timeouts, persisted `currentTerm`/`votedFor`, PreVote, 3-node Docker cluster | ✅ Done |
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
-| 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | 🔨 In progress (step 2 of 4 done) |
+| 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | 🔨 In progress (step 3 of 4 done) |
 | 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
 
 ## License
