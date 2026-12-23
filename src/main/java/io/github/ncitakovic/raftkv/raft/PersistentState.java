@@ -1,14 +1,13 @@
 package io.github.ncitakovic.raftkv.raft;
 
+import io.github.ncitakovic.raftkv.log.AtomicFiles;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Objects;
 import java.util.Optional;
@@ -159,27 +158,10 @@ public final class PersistentState implements Closeable {
             }
             ch.force(true);
         }
-        try {
-            Files.move(tmpFile, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            throw new IOException("File system does not support atomic rename: " + file.getParent(), e);
-        }
-        fsyncDirectory(file.getParent());
+        AtomicFiles.moveIntoPlace(tmpFile, file);
         // Update memory only after the disk write succeeded, so memory never runs ahead of disk.
         currentTerm = term;
         votedFor = vote;
-    }
-
-    /**
-     * Makes the rename durable. On Linux a rename lives in the directory entry, which has its own
-     * fsync. Windows does not allow opening a directory this way; there NTFS journals the rename.
-     */
-    private static void fsyncDirectory(Path dir) {
-        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
-            ch.force(true);
-        } catch (IOException e) {
-            log.debug("Directory fsync not supported on this platform: {}", e.toString());
-        }
     }
 
     // ---- file format ----
