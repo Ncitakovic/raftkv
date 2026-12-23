@@ -186,7 +186,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | ✅ Done |
-| 6 | Snapshots and log compaction; benchmarks (throughput, failover time) | ⏳ Planned |
+| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (plan) |
 
 ## License
 

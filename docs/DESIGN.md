@@ -795,9 +795,55 @@ As built (step 4):
 
 ## 7. Milestone 6: snapshots and benchmarks (planned)
 
-- Periodically write the state machine to a snapshot file, then discard log entries it covers. Followers that fall too far behind receive the snapshot (`InstallSnapshot`).
-- Measure write throughput and latency (p50/p99) for 1, 3 and 5 nodes, and **failover time**: from killing the leader to the first successful write on the new one.
-- Try group commit and compare `fsync` cost before and after.
+Goal: the log no longer grows forever. Each node periodically saves the state machine to a snapshot file and deletes the log entries it covers; a follower too far behind gets the leader's snapshot (`InstallSnapshot`). Every guarantee of milestones 4 and 5 still holds with snapshots happening under faults. Then measure the cluster: write throughput and latency for 1, 3 and 5 nodes, failover time, and the effect of group commit.
+
+### 7.1 Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| When to snapshot | When **`lastApplied - snapshotIndex >= snapshotThreshold`** (`RaftConfig`, env `RAFTKV_SNAPSHOT_THRESHOLD`, default **10 000** entries). Each node decides on its own; only committed, applied entries are covered. | The Raft paper's rule (§7): every server snapshots independently. A count is deterministic in the simulation, unlike a size in bytes or a timer. Tests use a threshold of 5–50 so snapshots happen all the time. |
+| Who does the work | The **Raft thread** copies the state (an immutable copy of the map, plus `lastIncludedIndex` and `lastIncludedTerm`); **one background thread** encodes it, writes and fsyncs the file; the result goes back to the Raft thread, which then compacts the log. At most one snapshot is in progress. | All Raft state is still changed by one thread; the slow part (disk) does not delay heartbeats. Copying a map of this size is fast; a copy-on-write map is not needed. |
+| Snapshot file | `snapshot` in the data directory: magic `"RSNP"`, version, `lastIncludedIndex`, `lastIncludedTerm`, the entries (key, value), CRC32 of the whole file. Written as `snapshot.tmp`, fsync'd, **atomically renamed**, directory fsync'd. A bad CRC or version refuses to start (not crash damage: the rename is atomic). | A crash at any point leaves either the old snapshot or the new one, never half of one. Same rules as `RaftLog`: torn data is cut, wrong data stops the node. |
+| Log compaction | `RaftLog` gets a **base** (`baseIndex`, `baseTerm`) in a new file header (**version 2**; a version-1 file is read as base 0, 0). `compactUpTo(index, term)` writes the entries after `index` to `raft-log.tmp`, fsyncs, renames over `raft-log`. **Order on disk: snapshot first, then the log.** `termAt(baseIndex)` returns `baseTerm`; an entry at or below the base is gone. | Rewriting the short tail is simple and the tail is small right after a snapshot (no segments to manage). With the snapshot written first, a crash between the two leaves a snapshot plus a longer log, which recovery handles; the reverse order could lose entries. |
+| Restart | Load the snapshot into the state machine, set `commitIndex = lastApplied = lastIncludedIndex`, then the log after the base. If the log's base is below the snapshot (crash before compaction), the covered entries are skipped; if the log ends before the snapshot index, it is treated as empty after the snapshot. | A snapshot holds only committed entries, so its index is a safe commit index after a restart. |
+| `InstallSnapshot` | A new RPC on the `Raft` service, as in the paper (§7): `term`, `leader_id`, `last_included_index`, `last_included_term`, `offset`, `data`, `done`. **Chunks of 1 MiB** (gRPC's default limit is 4 MiB). Sent when a follower's `nextIndex <= baseIndex`. The follower writes chunks to `snapshot.tmp` in order (a chunk at the wrong offset is refused with the expected offset, so the leader restarts or resumes); on `done` it replaces its snapshot, keeps its log after `last_included_index` only if its entry there has `last_included_term`, otherwise deletes the whole log, and loads the snapshot into the state machine. | The paper's design, so reviewers recognise it. Chunks keep one message under the gRPC limit whatever the state size. Term checks and the election timer reset exactly as for `AppendEntries`. |
+| Client view | **Unchanged.** No new client RPC, error or field. `KvStateMachine` gains `snapshot()`/`restore()`. | Snapshots are internal. |
+| Group commit | The leader stops doing one fsync per `Put`: proposals that arrive while a write is being prepared are appended to the log **in one batch with one fsync** (a flush task on the Raft thread, run after the queued proposals). fsync stays on the Raft thread. Measured before and after on the same machine. | The biggest limit found in milestone 3 (~52 writes/s, one fsync per write, §4.9). Moving fsync off the Raft thread is a larger change and stays future work if batching is enough. |
+| Benchmarks | A small Java load tool (`bench` Maven profile, not JMH: the cost is network and disk, not JVM code) against the Docker cluster: N clients doing `Put`s for a fixed time, then reads. Reported: writes/s, p50/p99/max latency, for **1, 3 and 5 nodes**, before and after group commit; **failover time** = from killing the leader to the first acknowledged write on the new one, 20 times. Results in `docs/BENCHMARKS.md` with the machine described. | Docker is the environment every reader can reproduce; kind adds `port-forward` latency (§6.5). The numbers are relative (Docker Desktop on Windows), and the document says so. |
+
+### 7.2 What has to stay true (and is tested)
+
+- **No acknowledged write lost** when snapshots, compaction and `InstallSnapshot` happen under the hostile network of milestone 4, and under the Docker and Kubernetes faults of milestone 5 (both suites run with a small threshold, so every round crosses several snapshots).
+- **State Machine Safety**: every node applies the same command at each index; a node that installs a snapshot ends with the same state as one that applied the entries.
+- **A snapshot never covers an uncommitted entry.**
+- **Crash at any point** of snapshot writing or compaction loses nothing (unit tests that stop between the steps, as in milestone 1).
+- Linearizable histories everywhere, as before.
+
+### 7.3 Steps
+
+Each step is a branch `milestone-6/<step-name>` and a pull request.
+
+| # | Branch | What | Main tests and checks |
+|---|---|---|---|
+| 1 | `snapshot-file` | `SnapshotFile` (format, atomic write, load); `StateMachine.snapshot()/restore()`; `KvStateMachine` implements them | unit tests: round trip, empty state, crash before the rename leaves the old snapshot, corrupt CRC / unknown version refused, a stray `snapshot.tmp` ignored |
+| 2 | `log-compaction` | `RaftLog` version 2 with a base and `compactUpTo`; `RaftNode` takes snapshots at the threshold (copy on the Raft thread, write in the background, compact after) and restarts from snapshot + log; `RAFTKV_SNAPSHOT_THRESHOLD` | unit tests: version-1 file opens, compaction keeps the tail, crash between snapshot and compaction, restart from snapshot; the simulations with threshold 5–50 (elections, replication, hostile network, histories) stay green; **mutation: snapshot up to `lastIndex` instead of `lastApplied` must fail a test** |
+| 3 | `install-snapshot` | the RPC (proto, `GrpcRaftTransport`, `RaftService`), leader side (send when `nextIndex <= baseIndex`, chunks, resume), follower side (`InstallSnapshotHandler`) | handler unit tests (stale term, wrong offset, duplicate and reordered chunks, matching vs conflicting suffix); simulation: a follower cut off across several snapshots rejoins and matches; hostile-network runs; **mutations: a follower that keeps its log suffix when the term at `last_included_index` differs, and one that does not reset its election timer, must each fail a test** |
+| 4 | `group-commit` | batched appends on the leader | unit tests: several proposals in one batch, one fsync (counted), each completes at its own index, a failed write fails the whole batch; all existing suites green; throughput measured before and after |
+| 5 | `benchmarks` | the load tool (`bench` profile), 5-node compose file, `docs/BENCHMARKS.md`, failover measurement | the tool's own unit tests (percentiles, report); every number in the document comes from a run in the repo |
+| 6 | `wrap-up` | Docker chaos and Kubernetes suites with a small threshold, README (status: complete), DESIGN, `docs/milestone-6-explained.sr.md`, CV bullet | Docker chaos and the Kubernetes suite N times in a row each, locally and on CI, with snapshots happening in every round |
+
+**Stop and ask** (on top of the earlier rules): a Raft rule outside snapshots would have to change; a planned mutation does not fail; any check finds a lost acknowledged write or a non-linearizable history; group commit changes what clients see; a benchmark number cannot be reproduced.
+
+### 7.4 Not in this milestone
+
+- fsync off the Raft thread, segmented logs, snapshot compression, streaming a snapshot without a full copy in memory.
+- Leadership transfer, membership changes, client sessions (exactly-once writes) — listed in §6.4 and §4.9.
+
+### 7.5 Known limits and risks
+
+- **The whole state is copied in memory** for a snapshot and held whole by a follower installing one. Fine for this store's size; a production store would stream it.
+- **Benchmarks on Docker Desktop on Windows** measure this machine (fsync through a VM); the document reports them as relative numbers.
+- **CI time**: snapshots in the simulations add little; benchmarks run by hand, not in CI.
 
 ## 8. References
 
