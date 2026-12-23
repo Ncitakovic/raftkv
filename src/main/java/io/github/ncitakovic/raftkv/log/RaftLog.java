@@ -17,15 +17,22 @@ import org.slf4j.LoggerFactory;
 
 /**
  * The Raft log on local disk: entries with a term, checksummed and fsync'd, plus deletion of a
- * suffix, which a follower needs when its log conflicts with the leader's.
+ * suffix, which a follower needs when its log conflicts with the leader's, and of a prefix, once a
+ * snapshot covers it.
  *
  * <p>File layout (big-endian):
  *
  * <pre>
- * file header: magic "RLOG" (int) | version (byte)
+ * file header: magic "RLOG" (int) | version 2 (byte) | baseIndex (long) | baseTerm (long)
  * record:      length (int) | crc32 of payload (int) | payload
  * payload:     index (long) | term (long) | type (byte) | keyLen (int) | key | valueLen (int) | value
  * </pre>
+ *
+ * <p><b>Base.</b> Entries up to {@code baseIndex} are deleted because a snapshot covers them
+ * ({@link #compactUpTo}); the first record has index {@code baseIndex + 1}. {@code baseTerm} is the
+ * term of the entry at {@code baseIndex}, still needed for the consistency check of the next entry.
+ * A version-1 file (milestones 3–5) has only magic and version in its header and base 0; it is read
+ * as it is and rewritten as version 2 at its first compaction.
  *
  * <p><b>Recovery:</b> records are replayed until the first one that
  * is incomplete or fails its checksum, and the file is cut there. That is the torn tail of a crash
@@ -37,8 +44,8 @@ import org.slf4j.LoggerFactory;
  * forced to disk. A crash between a truncate and the following append leaves a shorter log, which
  * is safe: the leader sends the missing entries again.
  *
- * <p>All entries are also kept in memory (until snapshots, milestone 6). Not thread-safe: only the
- * Raft thread uses it.
+ * <p>All entries after the base are also kept in memory. Not thread-safe: only the Raft thread
+ * uses it.
  */
 public final class RaftLog implements Closeable {
 
@@ -46,33 +53,48 @@ public final class RaftLog implements Closeable {
 
     /** "RLOG" in ASCII. */
     static final int MAGIC = 0x524C4F47;
-    static final byte VERSION = 1;
-    static final int FILE_HEADER_BYTES = Integer.BYTES + 1;
+    static final byte VERSION = 2;
+    static final byte VERSION_1 = 1;
+    static final int V1_HEADER_BYTES = Integer.BYTES + 1;
+    static final int FILE_HEADER_BYTES = V1_HEADER_BYTES + Long.BYTES * 2;
+    static final String TMP_SUFFIX = ".tmp";
     private static final int RECORD_HEADER_BYTES = Integer.BYTES * 2;
     /** Upper bound on one record, to reject garbage lengths from a damaged file. */
     static final int MAX_RECORD_BYTES = 16 * 1024 * 1024;
 
     private final Path file;
-    private final FileChannel channel;
-    /** {@code entries.get(i)} has index {@code i + 1}. */
+    private FileChannel channel;
+    private long baseIndex;
+    private long baseTerm;
+    /** {@code entries.get(i)} has index {@code baseIndex + i + 1}. */
     private final List<LogEntry> entries;
     /** File offset at which the record of {@code entries.get(i)} starts. */
     private final List<Long> offsets;
     private long endOffset;
 
-    private RaftLog(Path file, FileChannel channel, List<LogEntry> entries, List<Long> offsets, long endOffset) {
+    private RaftLog(Path file, FileChannel channel, long baseIndex, long baseTerm, List<LogEntry> entries,
+            List<Long> offsets, long endOffset) {
         this.file = file;
         this.channel = channel;
+        this.baseIndex = baseIndex;
+        this.baseTerm = baseTerm;
         this.entries = entries;
         this.offsets = offsets;
         this.endOffset = endOffset;
     }
 
-    /** Opens the log at {@code file}, creating an empty one if there is none. */
+    /**
+     * Opens the log at {@code file}, creating an empty one if there is none. A leftover
+     * {@code <file>.tmp} is from a compaction that never finished and is deleted.
+     */
     public static RaftLog open(Path file) throws IOException {
         Path parent = file.toAbsolutePath().getParent();
         if (parent != null) {
             Files.createDirectories(parent);
+        }
+        Path tmp = tmpFile(file);
+        if (Files.deleteIfExists(tmp)) {
+            log.warn("Discarded unfinished log compaction {}", tmp);
         }
         FileChannel channel = FileChannel.open(file,
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
@@ -86,66 +108,108 @@ public final class RaftLog implements Closeable {
 
     private static RaftLog open(Path file, FileChannel channel) throws IOException {
         long size = channel.size();
-        if (size < FILE_HEADER_BYTES) {
-            // A new file, or a crash while its header was being written: no record can exist yet.
-            if (size > 0) {
-                log.warn("Raft log {} has an incomplete header ({} bytes); starting it empty", file, size);
-            }
-            ByteBuffer header = ByteBuffer.allocate(FILE_HEADER_BYTES).putInt(MAGIC).put(VERSION).flip();
-            channel.truncate(0);
-            writeFully(channel, header, 0);
-            channel.force(true);
-            return new RaftLog(file, channel, new ArrayList<>(), new ArrayList<>(), FILE_HEADER_BYTES);
+        if (size < V1_HEADER_BYTES) {
+            return startEmpty(file, channel, size);
         }
-
-        ByteBuffer header = ByteBuffer.allocate(FILE_HEADER_BYTES);
-        readFully(channel, header, 0);
-        header.flip();
-        if (header.getInt() != MAGIC) {
+        ByteBuffer start = ByteBuffer.allocate(V1_HEADER_BYTES);
+        readFully(channel, start, 0);
+        start.flip();
+        if (start.getInt() != MAGIC) {
             throw new IOException(file + " is not a RaftKV Raft log");
         }
-        byte version = header.get();
-        if (version != VERSION) {
+        byte version = start.get();
+        long base = 0;
+        long term = 0;
+        long headerBytes;
+        if (version == VERSION_1) {
+            headerBytes = V1_HEADER_BYTES;
+        } else if (version == VERSION) {
+            if (size < FILE_HEADER_BYTES) {
+                // Only a new file is written in place, so this is a crash while creating it.
+                return startEmpty(file, channel, size);
+            }
+            ByteBuffer rest = ByteBuffer.allocate(Long.BYTES * 2);
+            readFully(channel, rest, V1_HEADER_BYTES);
+            rest.flip();
+            base = rest.getLong();
+            term = rest.getLong();
+            if (base < 0 || term < 0 || (base == 0) != (term == 0)) {
+                throw new IOException("Invalid base " + base + " / term " + term + " in " + file);
+            }
+            headerBytes = FILE_HEADER_BYTES;
+        } else {
             throw new IOException("Unsupported Raft log version " + version + " in " + file);
         }
 
         List<LogEntry> entries = new ArrayList<>();
         List<Long> offsets = new ArrayList<>();
-        long validEnd = replay(file, channel, entries, offsets);
+        long validEnd = replay(file, channel, headerBytes, base, term, entries, offsets);
         if (validEnd < size) {
             log.warn("Truncating {} bytes of torn or corrupt data at the end of {}", size - validEnd, file);
             channel.truncate(validEnd);
             channel.force(true);
         }
-        log.info("Opened Raft log {} with {} entries", file, entries.size());
-        return new RaftLog(file, channel, entries, offsets, validEnd);
+        log.info("Opened Raft log {} with {} entries after base {}", file, entries.size(), base);
+        return new RaftLog(file, channel, base, term, entries, offsets, validEnd);
     }
 
-    /** Index of the last entry, or 0 if the log is empty. */
+    /** A new file, or a crash while its header was being written: no record can exist yet. */
+    private static RaftLog startEmpty(Path file, FileChannel channel, long size) throws IOException {
+        if (size > 0) {
+            log.warn("Raft log {} has an incomplete header ({} bytes); starting it empty", file, size);
+        }
+        channel.truncate(0);
+        writeFully(channel, header(0, 0), 0);
+        channel.force(true);
+        return new RaftLog(file, channel, 0, 0, new ArrayList<>(), new ArrayList<>(), FILE_HEADER_BYTES);
+    }
+
+    private static ByteBuffer header(long baseIndex, long baseTerm) {
+        return ByteBuffer.allocate(FILE_HEADER_BYTES).putInt(MAGIC).put(VERSION).putLong(baseIndex).putLong(baseTerm)
+                .flip();
+    }
+
+    private static Path tmpFile(Path file) {
+        return file.resolveSibling(file.getFileName() + TMP_SUFFIX);
+    }
+
+    /** Index of the last entry deleted by compaction (covered by a snapshot), or 0. */
+    public long baseIndex() {
+        return baseIndex;
+    }
+
+    /** Term of the entry at {@link #baseIndex()}, or 0. */
+    public long baseTerm() {
+        return baseTerm;
+    }
+
+    /** Index of the last entry (the base if no entry follows it), or 0 if the log is empty. */
     public long lastIndex() {
-        return entries.size();
+        return baseIndex + entries.size();
     }
 
-    /** Term of the last entry, or 0 if the log is empty. */
+    /** Term of the last entry (the base's if no entry follows it), or 0 if the log is empty. */
     public long lastTerm() {
-        return entries.isEmpty() ? 0 : entries.get(entries.size() - 1).term();
+        return entries.isEmpty() ? baseTerm : entries.get(entries.size() - 1).term();
     }
 
     /**
-     * Term of the entry at {@code index}; 0 for index 0 (the empty prefix every log shares).
+     * Term of the entry at {@code index}: the base term at {@link #baseIndex()} (0 for index 0, the
+     * empty prefix every log shares).
      *
-     * @throws IndexOutOfBoundsException if there is no entry at {@code index}
+     * @throws IndexOutOfBoundsException if {@code index} is below the base or past the end
      */
     public long termAt(long index) {
-        return index == 0 ? 0 : entry(index).term();
+        return index == baseIndex ? baseTerm : entry(index).term();
     }
 
-    /** @throws IndexOutOfBoundsException if there is no entry at {@code index} */
+    /** @throws IndexOutOfBoundsException if there is no entry at {@code index}, or it was compacted */
     public LogEntry entry(long index) {
-        if (index < 1 || index > lastIndex()) {
-            throw new IndexOutOfBoundsException("No entry at index " + index + "; last index is " + lastIndex());
+        if (index <= baseIndex || index > lastIndex()) {
+            throw new IndexOutOfBoundsException("No entry at index " + index + "; entries are "
+                    + (baseIndex + 1) + ".." + lastIndex());
         }
-        return entries.get((int) (index - 1));
+        return entries.get((int) (index - baseIndex - 1));
     }
 
     /**
@@ -153,13 +217,14 @@ public final class RaftLog implements Closeable {
      * {@code fromIndex} is just past the end.
      */
     public List<LogEntry> entriesFrom(long fromIndex, int maxEntries) {
-        if (fromIndex < 1 || fromIndex > lastIndex() + 1) {
-            throw new IndexOutOfBoundsException("fromIndex " + fromIndex + " outside 1.." + (lastIndex() + 1));
+        if (fromIndex <= baseIndex || fromIndex > lastIndex() + 1) {
+            throw new IndexOutOfBoundsException(
+                    "fromIndex " + fromIndex + " outside " + (baseIndex + 1) + ".." + (lastIndex() + 1));
         }
         if (maxEntries < 0) {
             throw new IllegalArgumentException("maxEntries must not be negative: " + maxEntries);
         }
-        int from = (int) (fromIndex - 1);
+        int from = (int) (fromIndex - baseIndex - 1);
         int to = (int) Math.min(entries.size(), (long) from + maxEntries);
         return List.copyOf(entries.subList(from, to));
     }
@@ -227,13 +292,14 @@ public final class RaftLog implements Closeable {
      * conflicts with the leader's. Deleting from {@code lastIndex() + 1} changes nothing.
      */
     public void truncateFrom(long index) throws IOException {
-        if (index < 1 || index > lastIndex() + 1) {
-            throw new IndexOutOfBoundsException("Cannot truncate from " + index + "; valid range is 1.." + (lastIndex() + 1));
+        if (index <= baseIndex || index > lastIndex() + 1) {
+            throw new IndexOutOfBoundsException("Cannot truncate from " + index + "; valid range is "
+                    + (baseIndex + 1) + ".." + (lastIndex() + 1));
         }
         if (index == lastIndex() + 1) {
             return;
         }
-        int from = (int) (index - 1);
+        int from = (int) (index - baseIndex - 1);
         long newEnd = offsets.get(from);
         channel.truncate(newEnd);
         channel.force(true);
@@ -241,6 +307,72 @@ public final class RaftLog implements Closeable {
         offsets.subList(from, offsets.size()).clear();
         endOffset = newEnd;
         log.info("Deleted Raft log entries from index {} on", index);
+    }
+
+    /**
+     * Deletes every entry up to and including {@code index}, which a snapshot now covers; the entry
+     * at {@code index} must have term {@code term}. The entries after it are written to
+     * {@code <file>.tmp} with the new base, fsync'd, and renamed over the log, so a crash leaves the
+     * old log or the new one. Compacting up to the base or below changes nothing.
+     *
+     * @throws IllegalArgumentException if {@code index} is past the end or its term is not {@code term}
+     * @throws IOException if writing fails; the log must not be used again (the node stops)
+     */
+    public void compactUpTo(long index, long term) throws IOException {
+        if (index <= baseIndex) {
+            return;
+        }
+        if (index > lastIndex()) {
+            throw new IllegalArgumentException("Cannot compact up to " + index + "; last index is " + lastIndex());
+        }
+        if (termAt(index) != term) {
+            throw new IllegalArgumentException("Entry " + index + " has term " + termAt(index) + ", not " + term);
+        }
+        List<LogEntry> kept = List.copyOf(entries.subList((int) (index - baseIndex), entries.size()));
+        rewrite(index, term, kept);
+        log.info("Compacted Raft log up to index {} (term {}); {} entries left", index, term, kept.size());
+    }
+
+    /**
+     * Deletes the whole log and starts it again after {@code index}, of {@code term}: what a follower
+     * does when it installs a snapshot its log does not match. Written like {@link #compactUpTo}.
+     */
+    public void resetTo(long index, long term) throws IOException {
+        if (index < 0 || term < 0 || (index == 0) != (term == 0)) {
+            throw new IllegalArgumentException("Invalid base " + index + " / term " + term);
+        }
+        rewrite(index, term, List.of());
+        log.info("Reset Raft log to start after index {} (term {})", index, term);
+    }
+
+    /** Replaces the file with one holding {@code kept} after the given base; then memory. */
+    private void rewrite(long newBaseIndex, long newBaseTerm, List<LogEntry> kept) throws IOException {
+        Path tmp = tmpFile(file);
+        List<Long> newOffsets = new ArrayList<>(kept.size());
+        long offset = FILE_HEADER_BYTES;
+        try (FileChannel out = FileChannel.open(tmp,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            writeFully(out, header(newBaseIndex, newBaseTerm), 0);
+            for (LogEntry entry : kept) {
+                byte[] record = record(entry);
+                writeFully(out, ByteBuffer.wrap(record), offset);
+                newOffsets.add(offset);
+                offset += record.length;
+            }
+            out.force(true);
+        }
+        // An open file cannot be renamed over on Windows, so close it first. If the rename fails, the
+        // old file is untouched; the caller stops the node either way.
+        channel.close();
+        AtomicFiles.moveIntoPlace(tmp, file);
+        channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        baseIndex = newBaseIndex;
+        baseTerm = newBaseTerm;
+        entries.clear();
+        entries.addAll(kept);
+        offsets.clear();
+        offsets.addAll(newOffsets);
+        endOffset = offset;
     }
 
     public Path file() {
@@ -298,9 +430,9 @@ public final class RaftLog implements Closeable {
     // ---- recovery ----
 
     /** Reads records into the lists; returns the offset just past the last intact record. */
-    private static long replay(Path file, FileChannel channel, List<LogEntry> out, List<Long> offsets)
-            throws IOException {
-        long position = FILE_HEADER_BYTES;
+    private static long replay(Path file, FileChannel channel, long headerBytes, long baseIndex, long baseTerm,
+            List<LogEntry> out, List<Long> offsets) throws IOException {
+        long position = headerBytes;
         long size = channel.size();
         ByteBuffer header = ByteBuffer.allocate(RECORD_HEADER_BYTES);
         while (position + RECORD_HEADER_BYTES <= size) {
@@ -325,12 +457,12 @@ public final class RaftLog implements Closeable {
             } catch (RuntimeException e) {
                 throw new IOException("Unreadable record at offset " + position + " in " + file, e);
             }
-            long expectedIndex = out.size() + 1L;
+            long expectedIndex = baseIndex + out.size() + 1L;
             if (entry.index() != expectedIndex) {
                 throw new IOException("Raft log index gap in " + file + ": expected " + expectedIndex
                         + " but found " + entry.index());
             }
-            long previousTerm = out.isEmpty() ? 0 : out.get(out.size() - 1).term();
+            long previousTerm = out.isEmpty() ? baseTerm : out.get(out.size() - 1).term();
             if (entry.term() < previousTerm) {
                 throw new IOException("Raft log term goes backwards in " + file + " at index " + entry.index()
                         + ": " + entry.term() + " after " + previousTerm);

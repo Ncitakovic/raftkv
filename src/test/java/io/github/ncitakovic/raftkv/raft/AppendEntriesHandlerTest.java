@@ -212,6 +212,61 @@ class AppendEntriesHandlerTest {
     }
 
     /** Appends one entry per term given, after the current end of the log. */
+    // ---- below the snapshot base (milestone 6) ----
+
+    @Test
+    void aRequestStartingBelowTheBaseIsCheckedFromTheBase() throws IOException {
+        fill(1, 1, 2, 2);
+        log.compactUpTo(3, 2);
+
+        AppendEntriesHandler.Result result = handler.handle(
+                request(3, 1, 1, 5, entry(1, "v1"), entry(2, "v2"), entry(2, "v2"), entry(3, "new")), 3);
+
+        assertTrue(result.success());
+        assertEquals(5, result.matchIndex());
+        assertEquals(5, result.commitIndex());
+        assertEquals(5, log.lastIndex());
+        assertEquals(3, log.termAt(5));
+        assertEquals(3, log.baseIndex());
+    }
+
+    @Test
+    void aRequestEntirelyBelowTheBaseSucceedsWithoutTouchingTheLog() throws IOException {
+        fill(1, 1, 2, 2);
+        log.compactUpTo(3, 2);
+
+        AppendEntriesHandler.Result result = handler.handle(request(2, 0, 0, 2, entry(1, "v1"), entry(1, "v1")), 3);
+        assertTrue(result.success());
+        assertEquals(2, result.matchIndex());
+        assertEquals(3, result.commitIndex(), "the commit index never goes down");
+
+        AppendEntriesHandler.Result heartbeat = handler.handle(request(2, 1, 1, 1), 3);
+        assertTrue(heartbeat.success());
+        assertEquals(1, heartbeat.matchIndex());
+        assertEquals(4, log.lastIndex());
+    }
+
+    @Test
+    void aLeaderWithAnotherTermAtTheBaseContradictsACommittedEntry() throws IOException {
+        fill(1, 1, 2);
+        log.compactUpTo(3, 2);
+
+        assertThrows(IllegalStateException.class,
+                () -> handler.handle(request(3, 1, 1, 3, entry(1, "v1"), entry(3, "x")), 3));
+        assertThrows(IllegalStateException.class, () -> handler.handle(request(3, 3, 1, 3), 3));
+        assertEquals(3, log.lastIndex());
+    }
+
+    @Test
+    void theConflictIndexNeverGoesBelowTheBase() throws IOException {
+        fill(1, 1, 2, 2, 2);
+        log.compactUpTo(3, 2);
+
+        AppendEntriesHandler.Result result = handler.handle(request(3, 5, 3, 3), 3);
+        assertFalse(result.success());
+        assertEquals(4, result.conflictIndex());
+    }
+
     private void fill(long... terms) throws IOException {
         for (long term : terms) {
             log.append(term, Command.put("k", bytes("v" + term)));

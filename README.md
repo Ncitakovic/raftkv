@@ -55,10 +55,11 @@ Restart the server (or the container) and the data is still there.
 | Variable           | Default  | Meaning |
 |--------------------|----------|---------|
 | `RAFTKV_PORT`      | `50051`  | Client gRPC port (`KeyValue` API) |
-| `RAFTKV_DATA_DIR`  | `./data` | Directory holding the log and the Raft state (`raft-state`) |
+| `RAFTKV_DATA_DIR`  | `./data` | Directory holding the log, the Raft state (`raft-state`) and the snapshot |
 | `RAFTKV_PEERS`     | (unset)  | Cluster members, e.g. `b=raftkv-b:50052,c=raftkv-c:50052`. May include this node (its own entry is ignored), so all members can share one setting. Unset: a one-member Raft cluster |
 | `RAFTKV_NODE_ID`   | (unset)  | This node's ID; required with `RAFTKV_PEERS` |
 | `RAFTKV_RAFT_PORT` | `50052`  | Node-to-node gRPC port (`Raft` service) |
+| `RAFTKV_SNAPSHOT_THRESHOLD` | `0` | Take a snapshot (file `snapshot` in the data directory) every this many applied entries and delete the log entries it covers; `0` = never |
 
 ## Run a 3-node cluster
 
@@ -186,7 +187,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | ✅ Done |
-| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (step 1 of 6 done) |
+| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (step 2 of 6 done) |
 
 ## License
 

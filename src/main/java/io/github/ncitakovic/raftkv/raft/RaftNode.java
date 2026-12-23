@@ -7,6 +7,7 @@ import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import io.github.ncitakovic.raftkv.log.Command;
 import io.github.ncitakovic.raftkv.log.LogEntry;
 import io.github.ncitakovic.raftkv.log.RaftLog;
+import io.github.ncitakovic.raftkv.log.Snapshot;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -22,6 +23,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
@@ -69,6 +72,13 @@ import org.slf4j.LoggerFactory;
  *       entries may still be committed by the next leader.
  * </ul>
  *
+ * <p><b>Snapshots</b> (§7). Once {@link RaftConfig#snapshotThreshold} entries have been applied
+ * since the last snapshot, this thread captures the state machine at {@code lastApplied} (only
+ * committed entries, never more) and hands it to the snapshot writer, which encodes and saves it on
+ * its own thread. When it is durable, this thread deletes the log entries it covers. On start the
+ * latest snapshot is loaded first: the state machine is restored from it and the commit index starts
+ * at its index, since it holds only committed entries.
+ *
  * <p><b>One thread.</b> All state is read and changed only by tasks on the {@link Scheduler}, which
  * runs them one at a time. Incoming RPCs, proposals and transport responses are handed to that
  * thread; nothing here needs a lock. {@link #status()} is a snapshot published for other threads.
@@ -96,6 +106,8 @@ public final class RaftNode {
     private final Scheduler scheduler;
     private final RandomGenerator random;
     private final RaftConfig config;
+    private final SnapshotStore snapshots;
+    private final Executor snapshotWriter;
     private final int majority;
 
     // ---- Raft-thread state: read and written only by tasks on the scheduler ----
@@ -114,6 +126,9 @@ public final class RaftNode {
     // Volatile state (Figure 2): rebuilt after a restart, as the leader's commit index becomes known.
     private long commitIndex;
     private long lastApplied;
+    // Snapshots: index of the latest durable one, and whether the writer is busy with the next.
+    private long snapshotIndex;
+    private boolean snapshotInProgress;
     // Leader only: reset on every election.
     private final Map<String, Long> nextIndex = new HashMap<>();
     private final Map<String, Long> matchIndex = new HashMap<>();
@@ -130,6 +145,7 @@ public final class RaftNode {
     private volatile StatusListener statusListener = StatusListener.NONE;
     private volatile long publishedCommitIndex;
     private volatile long publishedLastApplied;
+    private volatile long publishedSnapshotIndex;
 
     /**
      * @param selfId this node's ID, as stored in {@code votedFor} and sent as {@code candidate_id}
@@ -141,6 +157,20 @@ public final class RaftNode {
     public RaftNode(String selfId, Collection<String> peerIds, PersistentState state, RaftLog raftLog,
             StateMachine stateMachine, RaftTransport transport, Scheduler scheduler, RandomGenerator random,
             RaftConfig config) {
+        this(selfId, peerIds, state, raftLog, stateMachine, transport, scheduler, random, config, SnapshotStore.NONE,
+                Runnable::run);
+        if (config.snapshotThreshold() > 0) {
+            throw new IllegalArgumentException("Snapshots need a SnapshotStore and a snapshot writer");
+        }
+    }
+
+    /**
+     * @param snapshots where snapshots are loaded from on start and saved to
+     * @param snapshotWriter runs the encoding and saving of a snapshot off the Raft thread
+     */
+    public RaftNode(String selfId, Collection<String> peerIds, PersistentState state, RaftLog raftLog,
+            StateMachine stateMachine, RaftTransport transport, Scheduler scheduler, RandomGenerator random,
+            RaftConfig config, SnapshotStore snapshots, Executor snapshotWriter) {
         this.selfId = Objects.requireNonNull(selfId, "selfId");
         if (selfId.isBlank()) {
             throw new IllegalArgumentException("selfId must not be blank");
@@ -162,6 +192,8 @@ public final class RaftNode {
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         this.random = Objects.requireNonNull(random, "random");
         this.config = Objects.requireNonNull(config, "config");
+        this.snapshots = Objects.requireNonNull(snapshots, "snapshots");
+        this.snapshotWriter = Objects.requireNonNull(snapshotWriter, "snapshotWriter");
         this.majority = (this.peerIds.size() + 1) / 2 + 1;
         this.status = new RaftStatus(Role.FOLLOWER, state.currentTerm(), Optional.empty());
     }
@@ -175,8 +207,10 @@ public final class RaftNode {
     }
 
     /**
-     * Starts as a follower in the persisted term, with a fresh election timeout. A single-node
-     * cluster does not wait for it: nobody else could lead, so it becomes leader at once.
+     * Loads the latest snapshot, then starts as a follower in the persisted term, with a fresh
+     * election timeout. A single-node cluster does not wait for it: nobody else could lead, so it
+     * becomes leader at once. If the snapshot cannot be loaded or does not fit the log, the node
+     * stops.
      */
     public void start() {
         scheduler.execute(() -> {
@@ -184,6 +218,12 @@ public final class RaftNode {
                 return;
             }
             started = true;
+            try {
+                recoverFromSnapshot();
+            } catch (IOException | RuntimeException e) {
+                failStop(e);
+                return;
+            }
             role = Role.FOLLOWER;
             publishStatus();
             logRoleChange();
@@ -215,6 +255,111 @@ public final class RaftNode {
     /** Highest log index applied to the state machine; may lag the Raft thread slightly. */
     public long lastApplied() {
         return publishedLastApplied;
+    }
+
+    // ---- snapshots ----
+
+    /**
+     * Restores the state machine from the latest snapshot and makes the log fit it. The snapshot is
+     * always written before the log is compacted, so the log's base is never past it. If the log
+     * still holds the snapshot's last entry (a crash before compaction), the covered entries are
+     * deleted now; if it does not, the log is from before the snapshot and is started again after it.
+     */
+    private void recoverFromSnapshot() throws IOException {
+        Optional<Snapshot> loaded = snapshots.load();
+        if (loaded.isEmpty()) {
+            if (raftLog.baseIndex() > 0) {
+                throw new IOException("The Raft log starts after index " + raftLog.baseIndex()
+                        + " but there is no snapshot: the entries before it are lost");
+            }
+            return;
+        }
+        Snapshot snapshot = loaded.get();
+        long index = snapshot.lastIncludedIndex();
+        long term = snapshot.lastIncludedTerm();
+        if (raftLog.baseIndex() > index) {
+            throw new IOException("The Raft log starts after index " + raftLog.baseIndex()
+                    + ", past the snapshot at " + index + ": the entries between them are lost");
+        }
+        if (raftLog.lastIndex() >= index && raftLog.termAt(index) == term) {
+            raftLog.compactUpTo(index, term);
+        } else {
+            log.warn("node {}: the Raft log does not hold the snapshot's last entry {} (term {}); starting the log after it",
+                    selfId, index, term);
+            raftLog.resetTo(index, term);
+        }
+        stateMachine.restore(index, snapshot.data());
+        commitIndex = index;
+        lastApplied = index;
+        snapshotIndex = index;
+        publishedSnapshotIndex = index;
+        publishedCommitIndex = index;
+        publishedLastApplied = index;
+        log.info("node {} restored {}", selfId, snapshot);
+    }
+
+    /**
+     * Starts a snapshot at {@code lastApplied} if the threshold is reached and none is in progress.
+     * Only the capture runs here; encoding and saving run on the snapshot writer.
+     */
+    private void maybeTakeSnapshot() {
+        long threshold = config.snapshotThreshold();
+        if (threshold <= 0 || snapshotInProgress || stopped || lastApplied - snapshotIndex < threshold) {
+            return;
+        }
+        long index = lastApplied;
+        long term = raftLog.termAt(index);
+        StateMachine.SnapshotEncoder encoder = stateMachine.snapshot();
+        snapshotInProgress = true;
+        try {
+            snapshotWriter.execute(() -> {
+                Runnable then;
+                try {
+                    snapshots.save(new Snapshot(index, term, encoder.encode()));
+                    then = () -> onSnapshotSaved(index, term);
+                } catch (IOException | RuntimeException e) {
+                    then = () -> onSnapshotFailed(e);
+                }
+                try {
+                    scheduler.execute(then);
+                } catch (RejectedExecutionException e) {
+                    // The node stopped meanwhile; the next start compacts up to a saved snapshot.
+                    log.debug("node {}: stopped before the snapshot at {} was handled", selfId, index);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            snapshotInProgress = false; // the writer is shutting down with the node
+            log.debug("node {}: snapshot writer refused the task: {}", selfId, e.toString());
+        }
+    }
+
+    /** The snapshot at {@code index} is durable: the log entries it covers can go. */
+    private void onSnapshotSaved(long index, long term) {
+        snapshotInProgress = false;
+        if (stopped) {
+            return;
+        }
+        snapshotIndex = Math.max(snapshotIndex, index);
+        publishedSnapshotIndex = snapshotIndex;
+        try {
+            raftLog.compactUpTo(index, term);
+        } catch (IOException | RuntimeException e) {
+            failStop(e);
+            return;
+        }
+        maybeTakeSnapshot(); // entries applied meanwhile may already reach the threshold again
+    }
+
+    private void onSnapshotFailed(Exception e) {
+        snapshotInProgress = false;
+        if (!stopped) {
+            failStop(e);
+        }
+    }
+
+    /** Index of the latest durable snapshot (0 if none); for tests. May lag the Raft thread. */
+    long snapshotIndex() {
+        return publishedSnapshotIndex;
     }
 
     // ---- linearizable reads (ReadIndex) ----
@@ -609,6 +754,12 @@ public final class RaftNode {
     private void sendAppendEntries(String peer) {
         long term = state.currentTerm();
         long next = nextIndex.get(peer);
+        if (next <= raftLog.baseIndex()) {
+            // The entries this follower needs are in the snapshot. Until InstallSnapshot exists (step 3
+            // of milestone 6) it cannot catch up; snapshots are off by default until then.
+            log.debug("node {}: {} needs entry {}, compacted into the snapshot", selfId, peer, next);
+            return;
+        }
         long prev = next - 1;
         AppendEntriesRequest.Builder request = AppendEntriesRequest.newBuilder()
                 .setTerm(term)
@@ -717,6 +868,7 @@ public final class RaftNode {
         if (!pendingReads.isEmpty()) {
             confirmReads();
         }
+        maybeTakeSnapshot();
     }
 
     private void failPending(String reason) {
