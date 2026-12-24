@@ -45,7 +45,7 @@ public final class AtomicFiles {
      * fsync. Windows refuses to open a directory this way (access denied); there NTFS journals the
      * rename. Any other failure means the rename may not be durable, so it is reported.
      */
-    static void fsyncDirectory(Path dir) throws IOException {
+    public static void fsyncDirectory(Path dir) throws IOException {
         try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
             ch.force(true);
         } catch (AccessDeniedException e) {

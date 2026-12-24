@@ -2,9 +2,9 @@ package io.github.ncitakovic.raftkv.raft;
 
 import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -12,6 +12,8 @@ import java.util.concurrent.TimeUnit;
  * thread is the node's Raft thread.
  */
 public final class ExecutorScheduler implements Scheduler, AutoCloseable {
+
+    private static final int CLOSE_TIMEOUT_SECONDS = 5;
 
     private final ScheduledExecutorService executor;
 
@@ -26,11 +28,13 @@ public final class ExecutorScheduler implements Scheduler, AutoCloseable {
     /** A scheduler with its own daemon thread named {@code threadName}, e.g. {@code raft-node-1}. */
     public static ExecutorScheduler singleThread(String threadName) {
         Objects.requireNonNull(threadName, "threadName");
-        return new ExecutorScheduler(Executors.newSingleThreadScheduledExecutor(task -> {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, task -> {
             Thread thread = new Thread(task, threadName);
             thread.setDaemon(true);
             return thread;
-        }));
+        });
+        executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false); // see close()
+        return new ExecutorScheduler(executor);
     }
 
     @Override
@@ -50,9 +54,23 @@ public final class ExecutorScheduler implements Scheduler, AutoCloseable {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
     }
 
-    /** Stops the thread; tasks not yet started are dropped. */
+    /**
+     * Stops the thread after the running task and the tasks already due; timers not yet due are
+     * dropped, and new tasks are refused. Nothing is interrupted: that would break off a disk write,
+     * which the node would take for a disk error. Only if this takes longer than
+     * {@value #CLOSE_TIMEOUT_SECONDS} s is the thread interrupted and the rest dropped. Must not be
+     * called on the Raft thread, which would wait for its own end.
+     */
     @Override
     public void close() {
+        executor.shutdown();
+        try {
+            if (executor.awaitTermination(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         executor.shutdownNow();
     }
 }
