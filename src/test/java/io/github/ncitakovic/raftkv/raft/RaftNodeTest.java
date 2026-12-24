@@ -108,6 +108,16 @@ class RaftNodeTest {
     }
 
     /** Starts a 3-node cluster member and makes it leader of term 1 with n2's vote. */
+    /** Advances the clock by {@code ms} in heartbeat steps while {@code peer} answers every AppendEntries. */
+    private void advanceWhile(String peer, long ms) {
+        long step = RaftConfig.defaults().heartbeatInterval().toMillis();
+        for (long done = 0; done < ms; done += step) {
+            transport.acceptAppendEntries(peer);
+            scheduler.runPending();
+            scheduler.advance(Math.min(step, ms - done));
+        }
+    }
+
     private void startLeader() {
         startCandidate();
         vote("n2", 1, true);
@@ -285,8 +295,8 @@ class RaftNodeTest {
         scheduler.advance(HEARTBEAT);
         assertEquals(6, transport.appendEntries().size());
 
-        // A leader does not time out into a new election.
-        scheduler.advance(10 * TIMEOUT);
+        // A leader that a majority answers does not time out into a new election.
+        advanceWhile("n2", 10 * TIMEOUT);
         assertEquals(Role.LEADER, node.status().role());
         assertEquals(1, state.currentTerm());
     }
@@ -418,7 +428,7 @@ class RaftNodeTest {
     @Test
     void leaderAlwaysRefusesAPreVote() throws Exception {
         startLeader();
-        scheduler.advance(10 * TIMEOUT); // a leader hears no heartbeats, but it is the active leader
+        advanceWhile("n2", 10 * TIMEOUT); // a leader hears no heartbeats, but it is the active leader
 
         RequestVoteResponse reply = preVoteFrom("n3", 2, 0, 0);
 

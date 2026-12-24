@@ -10,7 +10,7 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 
 ## What works today
 
-- **Leader election (Raft)**: nodes exchange `RequestVote`/`AppendEntries` over gRPC ([`raft.proto`](src/main/proto/raft.proto)), elect one leader per term with randomized timeouts, and replace a failed leader in about 0.25 s. The term and vote are fsync'd before any reply. PreVote keeps a restarted or reconnected node from disrupting a healthy leader.
+- **Leader election (Raft)**: nodes exchange `RequestVote`/`AppendEntries` over gRPC ([`raft.proto`](src/main/proto/raft.proto)), elect one leader per term with randomized timeouts, and replace a failed leader in about 0.25 s. The term and vote are fsync'd before any reply. PreVote keeps a restarted or reconnected node from disrupting a healthy leader. Check-quorum makes a leader cut off from the majority step down within 0.3 s, so its clients are sent to the new one.
 - **Simulation tests**: 3- and 5-node clusters in one JVM on a fake clock, with crashes, restarts, partitions and client writes, on a calm and on a hostile network (delays longer than the election timeout, reordering, duplicated requests), 50 seeds per scenario and network. After every step they check the Raft safety properties: one leader per term, Log Matching, committed entries never change, State Machine Safety, Leader Completeness, and that acknowledged writes are committed. Includes the Raft paper's Figure 8 case.
 - **Linearizability checker** (test code): a Wing–Gong / Knossos-style search over client histories, per key, where operations with an unknown outcome stay open (they may take effect at any point after their call, or never). It checks the histories of concurrent simulated clients (retries, timeouts, leader hints) under random crashes, restarts and partitions on the hostile network, 200 seeds in CI, and catches a store that serves reads locally without ReadIndex.
 - **Log replication (Raft)**: every `Put`/`Delete` goes through the leader's log and is acknowledged only after a majority has fsync'd it and it is applied. A follower answers `FAILED_PRECONDITION` with the leader's ID in the `raftkv-leader-id` trailer. A write whose leader changed before it committed gets `UNAVAILABLE` "outcome unknown", never a false "failed".
@@ -60,6 +60,7 @@ Restart the server (or the container) and the data is still there.
 | `RAFTKV_NODE_ID`   | (unset)  | This node's ID; required with `RAFTKV_PEERS` |
 | `RAFTKV_RAFT_PORT` | `50052`  | Node-to-node gRPC port (`Raft` service) |
 | `RAFTKV_SNAPSHOT_THRESHOLD` | `10000` | Take a snapshot (file `snapshot` in the data directory) every this many applied entries and delete the log entries it covers; a follower that falls behind the leader's snapshot receives it (`InstallSnapshot`). `0` = never |
+| `RAFTKV_GROUP_COMMIT` | `true` | A leader writes the proposals waiting on its Raft thread with one fsync; `false` = one fsync per write (for comparing) |
 
 ## Run a 3-node cluster
 
@@ -187,7 +188,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | ✅ Done |
-| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (step 3 of 6 done) |
+| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (step 4 of 6 done) |
 
 ## License
 

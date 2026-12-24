@@ -206,9 +206,9 @@ class RaftNodeSnapshotTest {
         int chunks = countSnapshotsTo("n3");
         long heartbeat = RaftConfig.defaults().heartbeatInterval().toMillis();
 
-        scheduler.advance(heartbeat); // still in flight
+        advanceWhile("n2", heartbeat); // still in flight
         assertEquals(chunks, countSnapshotsTo("n3"));
-        scheduler.advance(RaftConfig.defaults().electionTimeoutMax().toMillis());
+        advanceWhile("n2", RaftConfig.defaults().electionTimeoutMax().toMillis());
         assertEquals(chunks + 1, countSnapshotsTo("n3"));
         assertEquals(0, lastSnapshotTo("n3").request().getOffset());
     }
@@ -517,6 +517,17 @@ class RaftNodeSnapshotTest {
     }
 
     /** A leader whose log is compacted up to 2 (its NOOP and one write, both on n2); n3 never answered. */
+    /** Advances the clock by {@code ms} in heartbeat steps while {@code peer} answers every AppendEntries. */
+    private void advanceWhile(String peer, long ms) {
+        long step = RaftConfig.defaults().heartbeatInterval().toMillis();
+        for (long done = 0; done < ms; done += step) {
+            transport.acceptAppendEntries(peer);
+            scheduler.runPending();
+            scheduler.advance(Math.min(step, ms - done));
+        }
+    }
+
+
     private void startLeaderWithCompactedLog() throws Exception {
         startLeader(2);
         replyAppend("n2", true, 1);

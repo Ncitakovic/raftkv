@@ -62,4 +62,20 @@ final class InMemoryTransport implements RaftTransport {
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("No RequestVote sent to " + peerId));
     }
+
+    /**
+     * Answers every unanswered AppendEntries to {@code peerId} with success, as a follower holding the
+     * entries would: a peer that keeps the leader's check-quorum satisfied.
+     */
+    void acceptAppendEntries(String peerId) {
+        for (Sent<AppendEntriesRequest, AppendEntriesResponse> sent : List.copyOf(appendEntries())) {
+            if (sent.peerId().equals(peerId) && !sent.reply().isDone()) {
+                AppendEntriesRequest request = sent.request();
+                sent.reply().complete(AppendEntriesResponse.newBuilder()
+                        .setTerm(request.getTerm()).setSuccess(true)
+                        .setMatchIndex(request.getPrevLogIndex() + request.getEntriesCount())
+                        .build());
+            }
+        }
+    }
 }
