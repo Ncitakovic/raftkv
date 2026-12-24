@@ -221,6 +221,22 @@ class KeyValueServiceTest {
         assertNull(store.lastWrite);
     }
 
+    @Test
+    void keyAndValueExactlyAtTheLimitAreAccepted() {
+        String key = "k".repeat(KeyValueService.MAX_KEY_BYTES);
+        byte[] value = new byte[KeyValueService.MAX_VALUE_BYTES];
+        client.put(PutRequest.newBuilder().setKey(key).setValue(ByteString.copyFrom(value)).build());
+        assertEquals(Command.put(key, value), store.lastWrite);
+    }
+
+    @Test
+    void theKeyLimitCountsBytesNotCharacters() {
+        String key = "š".repeat(KeyValueService.MAX_KEY_BYTES / 2 + 1); // 2 bytes each in UTF-8
+        StatusRuntimeException e = failure(client.delete(DeleteRequest.newBuilder().setKey(key).build()));
+        assertEquals(Status.Code.INVALID_ARGUMENT, e.getStatus().getCode());
+        assertNull(store.lastWrite);
+    }
+
     // ---- helpers ----
 
     private static PutRequest putRequest() {

@@ -19,6 +19,8 @@ This document describes what RaftKV does today, how Raft will be added, and the 
 
 ## 2. Milestone 1: durable single node (done)
 
+This section describes milestone 1 as it was built. Since then `RaftLog` has replaced `WriteAheadLog` and `RaftKvStore` has replaced `DurableKvStore` (§4.2), and group commit and snapshots have been added (§7). The durability promises below still hold; "Crash recovery" describes the current code.
+
 ### Write path
 
 1. `KeyValueService` validates the request (non-empty key ≤ 1 KiB, value ≤ 1 MiB).
@@ -31,7 +33,7 @@ Because step 3 finishes before step 5, **every acknowledged write is on disk**. 
 
 ### Read path
 
-Reads come straight from the in-memory map in `KvStateMachine`. On a single node this is trivially up to date. In a cluster it is not; see §4.4.
+Reads come straight from the in-memory map in `KvStateMachine`. On a single node this is trivially up to date. In a cluster it is not; see §4.6.
 
 ### Log format
 
@@ -43,9 +45,14 @@ Each record is `[length:int][crc32:int][payload]`, and the payload is `[index:lo
 
 ### Crash recovery
 
-On open, records are replayed from the start. Replay stops at the first record that is incomplete, has an impossible length, or fails its checksum. The file is truncated there and `fsync`'d.
+On open, records are replayed from the start. Replay stops at the first record that is incomplete, has an impossible length, or fails its checksum. What follows decides what that damage is:
 
-Truncating is safe because a record that failed to reach disk intact was never `fsync`'d, so it was never acknowledged. Dropping it cannot lose a write a client was told succeeded.
+- **No intact record after it: a torn tail.** The file is truncated there. This is safe because a record that failed to reach disk intact was never `fsync`'d, so it was never acknowledged.
+- **An intact record after it: not a torn tail.** The damaged record was probably `fsync`'d and acknowledged, and so were the ones after it. The log refuses to open and the file is left as it is. The one exception is a batch (several records, one `fsync`) that lost a disk sector in a power failure while later sectors were written. A lost sector past the old end of the file reads as zeros, so if a sector of the damaged part is all zeros, the file is truncated like any torn tail.
+
+Whatever is left is `fsync`'d before the log is used. A process killed between the write and the `fsync` leaves intact records that are only in the OS cache, and the node is about to report them as stored.
+
+**Known limits.** Damage to the very last record looks the same as a torn write, so it is cut even if that record had been acknowledged. The same goes for damage to a record whose value holds a sector of zeros.
 
 ### Log vs. state machine
 

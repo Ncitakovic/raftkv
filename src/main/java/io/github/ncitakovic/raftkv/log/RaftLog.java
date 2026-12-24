@@ -38,7 +38,13 @@ import org.slf4j.LoggerFactory;
  * is incomplete or fails its checksum, and the file is cut there. That is the torn tail of a crash
  * during an append, which was never fsync'd and so never acknowledged. Records that pass their
  * checksum but break the log's shape (an index gap, a term going backwards), a wrong magic number or
- * an unknown version are not crash damage: opening fails, and the file is left as it is.
+ * an unknown version are not crash damage: opening fails, and the file is left as it is. The same
+ * goes for a damaged record with an intact one after it, because the entries from there on may have
+ * been acknowledged. The one exception is a batch (one fsync for several records) that lost a disk
+ * sector in a power failure while later ones were written: a lost sector past the old end of the
+ * file reads as zeros, and then the batch is cut like any torn tail.
+ * What is left after recovery is forced to disk, since a process killed between write and fsync
+ * leaves records that are intact but only in the OS cache.
  *
  * <p><b>Durability.</b> {@link #append} and {@link #truncateFrom} return only after the change is
  * forced to disk. A crash between a truncate and the following append leaves a shorter log, which
@@ -61,6 +67,11 @@ public final class RaftLog implements Closeable {
     private static final int RECORD_HEADER_BYTES = Integer.BYTES * 2;
     /** Upper bound on one record, to reject garbage lengths from a damaged file. */
     static final int MAX_RECORD_BYTES = 16 * 1024 * 1024;
+    /** Payload of an entry with an empty key and value. */
+    private static final int MIN_PAYLOAD_BYTES = Long.BYTES * 2 + 1 + Integer.BYTES * 2;
+    /** The smallest unit a disk writes all or nothing. */
+    private static final int SECTOR_BYTES = 512;
+    private static final int SCAN_WINDOW_BYTES = 64 * 1024;
 
     private final Path file;
     private FileChannel channel;
@@ -107,7 +118,8 @@ public final class RaftLog implements Closeable {
         }
     }
 
-    private static RaftLog open(Path file, FileChannel channel) throws IOException {
+    /** Package-private for tests, which pass a channel that records fsyncs. */
+    static RaftLog open(Path file, FileChannel channel) throws IOException {
         long size = channel.size();
         if (size < V1_HEADER_BYTES) {
             return startEmpty(file, channel, size);
@@ -146,10 +158,17 @@ public final class RaftLog implements Closeable {
         List<Long> offsets = new ArrayList<>();
         long validEnd = replay(file, channel, headerBytes, base, term, entries, offsets);
         if (validEnd < size) {
+            long damagedIndex = base + entries.size() + 1;
+            long intact = findIntactRecord(channel, validEnd + 1, size, damagedIndex);
+            if (intact >= 0 && !lostASector(channel, validEnd, intact)) {
+                throw new IOException("Raft log " + file + " is damaged at offset " + validEnd + " (entry " + damagedIndex
+                        + "), before an intact record at offset " + intact + ". Refusing to start: cutting the log"
+                        + " there could lose acknowledged writes.");
+            }
             log.warn("Truncating {} bytes of torn or corrupt data at the end of {}", size - validEnd, file);
             channel.truncate(validEnd);
-            channel.force(true);
         }
+        channel.force(true); // intact records may be only in the OS cache; from here on they count as stored
         log.info("Opened Raft log {} with {} entries after base {}", file, entries.size(), base);
         return new RaftLog(file, channel, base, term, entries, offsets, validEnd);
     }
@@ -479,6 +498,65 @@ public final class RaftLog implements Closeable {
             position += RECORD_HEADER_BYTES + length;
         }
         return position;
+    }
+
+    /**
+     * Offset of the first intact record at {@code from} or later that holds an entry after
+     * {@code damagedIndex}, or -1. Looks at every offset, because the damaged length cannot be trusted.
+     */
+    private static long findIntactRecord(FileChannel channel, long from, long size, long damagedIndex)
+            throws IOException {
+        int needed = RECORD_HEADER_BYTES + Long.BYTES; // length, checksum, index
+        long maxIndex = damagedIndex + size / MIN_PAYLOAD_BYTES;
+        ByteBuffer window = ByteBuffer.allocate(SCAN_WINDOW_BYTES);
+        long position = from;
+        while (position + needed <= size) {
+            window.clear().limit((int) Math.min(window.capacity(), size - position));
+            readFully(channel, window, position);
+            int candidates = window.limit() - needed + 1;
+            for (int i = 0; i < candidates; i++) {
+                int length = window.getInt(i);
+                long index = window.getLong(i + RECORD_HEADER_BYTES);
+                long payloadAt = position + i + RECORD_HEADER_BYTES;
+                if (length < MIN_PAYLOAD_BYTES || length > MAX_RECORD_BYTES || payloadAt + length > size
+                        || index <= damagedIndex || index > maxIndex) {
+                    continue;
+                }
+                ByteBuffer payload = ByteBuffer.allocate(length);
+                readFully(channel, payload, payloadAt);
+                CRC32 crc = new CRC32();
+                crc.update(payload.array());
+                if ((int) crc.getValue() == window.getInt(i + Integer.BYTES)) {
+                    return position + i;
+                }
+            }
+            position += candidates;
+        }
+        return -1;
+    }
+
+    /**
+     * Whether a disk sector in {@code from..to} is all zeros (of the first one, the part after
+     * {@code from}): the trace of a sector that was never written.
+     */
+    private static boolean lostASector(FileChannel channel, long from, long to) throws IOException {
+        long start = from;
+        while (true) {
+            long end = (start / SECTOR_BYTES + 1) * SECTOR_BYTES;
+            if (end > to) {
+                return false; // shares its sector with the intact record, so it was written
+            }
+            ByteBuffer sector = ByteBuffer.allocate((int) (end - start));
+            readFully(channel, sector, start);
+            boolean zeros = true;
+            for (byte b : sector.array()) {
+                zeros &= b == 0;
+            }
+            if (zeros) {
+                return true;
+            }
+            start = end;
+        }
     }
 
     private static void readFully(FileChannel channel, ByteBuffer buffer, long position) throws IOException {
