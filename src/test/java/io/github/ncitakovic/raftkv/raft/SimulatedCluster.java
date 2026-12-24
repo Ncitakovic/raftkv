@@ -2,6 +2,8 @@ package io.github.ncitakovic.raftkv.raft;
 
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import io.github.ncitakovic.raftkv.log.Command;
@@ -15,6 +17,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -27,6 +30,7 @@ import java.util.SplittableRandom;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.random.RandomGenerator;
@@ -86,7 +90,7 @@ final class SimulatedCluster implements AutoCloseable {
 
     private final Path baseDir;
     private final List<String> ids;
-    private final RaftConfig config = RaftConfig.defaults();
+    private RaftConfig config = RaftConfig.defaults();
     private final FakeScheduler scheduler = new FakeScheduler();
     private final SplittableRandom networkRandom;
     private final Integer fixedDelayMs; // null = random delays
@@ -110,6 +114,13 @@ final class SimulatedCluster implements AutoCloseable {
     private final Map<Long, Long> committedInTerm = new HashMap<>();
     private final Map<String, Long> checkedCommitIndex = new HashMap<>();
     private final List<Map.Entry<String, LogEntry>> recentlyApplied = new ArrayList<>();
+    private final List<Restored> recentlyRestored = new ArrayList<>();
+    private String startingNode; // set while a node runs its start task: a restore then is a restart
+    private int snapshotsRestoredOnStart;
+    private int snapshotsInstalled;
+
+    /** A state machine restored from a snapshot: by a restart or by InstallSnapshot. */
+    private record Restored(String id, long index, byte[] data) {}
     private final TreeMap<Long, Command> acknowledged = new TreeMap<>();
     private final List<Map.Entry<Long, Command>> newlyAcknowledged = new ArrayList<>();
     private final List<String> readViolations = new ArrayList<>();
@@ -156,6 +167,16 @@ final class SimulatedCluster implements AutoCloseable {
         });
     }
 
+
+    /**
+     * Turns snapshots on for nodes started from now on: every {@code threshold} applied entries, sent
+     * in chunks of {@code chunkBytes}. The snapshot writer runs 1–5 ms later on the same clock; if the
+     * node crashes before that, the write never happens.
+     */
+    SimulatedCluster withSnapshots(long threshold, int chunkBytes) {
+        config = config.withSnapshotThreshold(threshold).withSnapshotChunkBytes(chunkBytes);
+        return this;
+    }
 
     // ---- lifecycle ----
 
@@ -206,15 +227,38 @@ final class SimulatedCluster implements AutoCloseable {
             @Override
             public void restore(long lastIncludedIndex, byte[] data) {
                 stateMachine.restore(lastIncludedIndex, data);
+                recentlyRestored.add(new Restored(id, lastIncludedIndex, data.clone()));
+                if (id.equals(startingNode)) {
+                    snapshotsRestoredOnStart++;
+                } else {
+                    snapshotsInstalled++;
+                }
             }
         };
+        int incarnation = incarnations.merge(id, 1, Integer::sum);
+        Executor snapshotWriter = task -> scheduler.schedule(Duration.ofMillis(networkRandom.nextInt(1, 6)), () -> {
+            if (running.containsKey(id) && incarnations.get(id) == incarnation) {
+                task.run();
+            }
+        });
         RaftNode node = new RaftNode(id, peers, state, raftLog, recording, new NodeTransport(id), scheduler,
-                random, config);
+                random, config, SnapshotStore.inDirectory(baseDir.resolve(id)), snapshotWriter);
         checkedCommitIndex.put(id, 0L); // the commit index starts at 0 again after a restart
-        incarnations.merge(id, 1, Integer::sum);
         running.put(id, new Member(node, state, raftLog, stateMachine));
+        startingNode = id;
         node.start();
         scheduler.runPending();
+        startingNode = null;
+    }
+
+    /** How many times a node restored a snapshot when it started. */
+    int snapshotsRestoredOnStart() {
+        return snapshotsRestoredOnStart;
+    }
+
+    /** How many snapshots followers installed from a leader (InstallSnapshot). */
+    int snapshotsInstalled() {
+        return snapshotsInstalled;
     }
 
     /** Kills {@code id}: its timers stop and it no longer sends or receives anything. */
@@ -514,7 +558,14 @@ final class SimulatedCluster implements AutoCloseable {
             String id = e.getKey();
             RaftLog log = e.getValue().raftLog();
             long commitIndex = e.getValue().node().commitIndex();
-            for (long i = checkedCommitIndex.get(id) + 1; i <= commitIndex; i++) {
+            long base = log.baseIndex();
+            if (base > checkedCommitIndex.get(id) && base <= commitIndex && committed.containsKey(base)
+                    && committed.get(base).term() != log.baseTerm()) {
+                throw new AssertionError(id + " has a snapshot at " + base + " of term " + log.baseTerm()
+                        + " but the committed entry there is " + committed.get(base) + ": " + describe());
+            }
+            // Entries up to the base are in the snapshot, checked when it is restored (below).
+            for (long i = Math.max(checkedCommitIndex.get(id), base) + 1; i <= commitIndex; i++) {
                 LogEntry entry = log.entry(i);
                 LogEntry known = committed.putIfAbsent(i, entry);
                 if (known == null) {
@@ -535,6 +586,10 @@ final class SimulatedCluster implements AutoCloseable {
             }
         }
         recentlyApplied.clear();
+        for (Restored restored : recentlyRestored) {
+            checkRestoredState(restored);
+        }
+        recentlyRestored.clear();
         for (Map.Entry<Long, Command> ack : newlyAcknowledged) {
             LogEntry entry = committed.get(ack.getKey());
             if (entry == null || !entry.command().equals(ack.getValue())) {
@@ -549,6 +604,26 @@ final class SimulatedCluster implements AutoCloseable {
         }
     }
 
+    /**
+     * State Machine Safety for a snapshot: the restored state is exactly what applying the committed
+     * entries up to its index gives.
+     */
+    private void checkRestoredState(Restored restored) {
+        KvStateMachine expected = new KvStateMachine();
+        for (long i = 1; i <= restored.index(); i++) {
+            LogEntry entry = committed.get(i);
+            if (entry == null) {
+                throw new AssertionError(restored.id() + " restored a snapshot at " + restored.index()
+                        + " but entry " + i + " was never seen committed: " + describe());
+            }
+            expected.apply(entry);
+        }
+        if (!Arrays.equals(expected.snapshot().encode(), restored.data())) {
+            throw new AssertionError(restored.id() + " restored a snapshot at " + restored.index()
+                    + " that differs from the committed entries up to it: " + describe());
+        }
+    }
+
     /** Two running nodes whose logs share an (index, term) are identical up to that index. */
     private void checkLogMatching() {
         List<Member> members = List.copyOf(running.values());
@@ -556,12 +631,17 @@ final class SimulatedCluster implements AutoCloseable {
             for (int b = a + 1; b < members.size(); b++) {
                 RaftLog x = members.get(a).raftLog();
                 RaftLog y = members.get(b).raftLog();
+                // Below the higher of the two bases one log has only its snapshot: nothing to compare.
+                long low = Math.max(x.baseIndex(), y.baseIndex());
                 long i = Math.min(x.lastIndex(), y.lastIndex());
-                while (i > 0 && x.termAt(i) != y.termAt(i)) {
+                while (i > low && x.termAt(i) != y.termAt(i)) {
                     i--;
                 }
+                if (i < low || x.termAt(i) != y.termAt(i)) {
+                    continue; // no index past both bases where the terms agree (a base is committed: see above)
+                }
                 // i: the highest index where both logs hold an entry of the same term.
-                for (long j = 1; j <= i; j++) {
+                for (long j = low + 1; j <= i; j++) {
                     if (!x.entry(j).equals(y.entry(j))) {
                         throw new AssertionError("Log Matching broken: " + members.get(a).node().status() + " and "
                                 + members.get(b).node().status() + " agree on the term at index " + i
@@ -586,6 +666,16 @@ final class SimulatedCluster implements AutoCloseable {
             RaftLog log = e.getValue().raftLog();
             for (LogEntry entry : committed.values()) {
                 if (committedInTerm.get(entry.index()) > s.term()) {
+                    continue;
+                }
+                if (entry.index() < log.baseIndex()) {
+                    continue; // in its snapshot, checked when restored
+                }
+                if (entry.index() == log.baseIndex()) {
+                    if (log.baseTerm() != entry.term()) {
+                        throw new AssertionError("Leader " + e.getKey() + " has a snapshot of term " + log.baseTerm()
+                                + " at committed entry " + entry + ": " + describe());
+                    }
                     continue;
                 }
                 if (entry.index() > log.lastIndex() || !log.entry(entry.index()).equals(entry)) {
@@ -697,6 +787,11 @@ final class SimulatedCluster implements AutoCloseable {
         @Override
         public CompletableFuture<AppendEntriesResponse> appendEntries(String peerId, AppendEntriesRequest request) {
             return deliver(from, peerId, node -> node.onAppendEntries(request));
+        }
+
+        @Override
+        public CompletableFuture<InstallSnapshotResponse> installSnapshot(String peerId, InstallSnapshotRequest request) {
+            return deliver(from, peerId, node -> node.onInstallSnapshot(request));
         }
     }
 

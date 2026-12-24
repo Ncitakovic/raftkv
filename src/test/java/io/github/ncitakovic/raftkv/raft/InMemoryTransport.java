@@ -2,6 +2,8 @@ package io.github.ncitakovic.raftkv.raft;
 
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import java.util.ArrayList;
@@ -18,6 +20,7 @@ final class InMemoryTransport implements RaftTransport {
 
     private final List<Sent<RequestVoteRequest, RequestVoteResponse>> requestVotes = new ArrayList<>();
     private final List<Sent<AppendEntriesRequest, AppendEntriesResponse>> appendEntries = new ArrayList<>();
+    private final List<Sent<InstallSnapshotRequest, InstallSnapshotResponse>> installSnapshots = new ArrayList<>();
 
     @Override
     public CompletableFuture<RequestVoteResponse> requestVote(String peerId, RequestVoteRequest request) {
@@ -31,6 +34,17 @@ final class InMemoryTransport implements RaftTransport {
         CompletableFuture<AppendEntriesResponse> reply = new CompletableFuture<>();
         appendEntries.add(new Sent<>(peerId, request, reply));
         return reply;
+    }
+
+    @Override
+    public CompletableFuture<InstallSnapshotResponse> installSnapshot(String peerId, InstallSnapshotRequest request) {
+        CompletableFuture<InstallSnapshotResponse> reply = new CompletableFuture<>();
+        installSnapshots.add(new Sent<>(peerId, request, reply));
+        return reply;
+    }
+
+    List<Sent<InstallSnapshotRequest, InstallSnapshotResponse>> installSnapshots() {
+        return installSnapshots;
     }
 
     List<Sent<RequestVoteRequest, RequestVoteResponse>> requestVotes() {

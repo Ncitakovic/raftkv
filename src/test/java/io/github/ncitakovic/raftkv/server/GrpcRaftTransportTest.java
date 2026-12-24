@@ -6,8 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.ByteString;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RaftGrpc;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
@@ -149,6 +152,19 @@ class GrpcRaftTransportTest {
         assertTrue(response.getSuccess());
         assertEquals(3, response.getTerm());
         assertEquals(new RaftStatus(Role.FOLLOWER, 3, Optional.of("a")), nodeB.status());
+    }
+
+    @Test
+    void snapshotChunkReachesTheNodeAndItAsksForTheNext() throws Exception {
+        InstallSnapshotResponse response = await(transport.installSnapshot("b", InstallSnapshotRequest.newBuilder()
+                .setTerm(2).setLeaderId("a").setLastIncludedIndex(10).setLastIncludedTerm(2)
+                .setOffset(0).setData(ByteString.copyFrom(new byte[] {1, 2, 3})).setDone(false)
+                .build()));
+
+        assertFalse(response.getInstalled());
+        assertEquals(3, response.getNextOffset());
+        assertEquals(2, response.getTerm());
+        assertEquals(new RaftStatus(Role.FOLLOWER, 2, Optional.of("a")), nodeB.status());
     }
 
     @Test

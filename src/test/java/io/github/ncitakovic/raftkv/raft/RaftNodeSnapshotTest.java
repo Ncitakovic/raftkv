@@ -11,6 +11,8 @@ import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
 import io.github.ncitakovic.raftkv.api.v1.CommandType;
 import io.github.ncitakovic.raftkv.api.v1.Entry;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import io.github.ncitakovic.raftkv.log.Command;
 import io.github.ncitakovic.raftkv.log.RaftLog;
@@ -51,6 +53,7 @@ class RaftNodeSnapshotTest {
     private QueuedWriter writer;
     private RaftNode node;
     private final List<String> stops = new ArrayList<>();
+    private int chunkBytes = RaftConfig.DEFAULT_SNAPSHOT_CHUNK_BYTES;
 
     @BeforeEach
     void setUp() throws IOException {
@@ -160,22 +163,248 @@ class RaftNodeSnapshotTest {
         assertTrue(restored.get("d").isEmpty(), "an uncommitted write is not in the snapshot");
     }
 
+    // ---- InstallSnapshot: leader ----
+
     @Test
-    void aLeaderDoesNotSendAFollowerEntriesThatAreCompacted() throws Exception {
-        startLeader(2); // n3 never answers: its nextIndex stays at 1
-        replyAppend("n2", true, 1);
-        node.propose(Command.put("a", bytes("1")));
+    void aLeaderSendsItsSnapshotInChunksToAFollowerBehindItsBase() throws Exception {
+        chunkBytes = 4;
+        startLeaderWithCompactedLog(); // n3 never answered: its nextIndex is 1, the base is 2
+        var first = lastSnapshotTo("n3");
+        assertEquals(2, first.request().getLastIncludedIndex());
+        assertEquals(1, first.request().getLastIncludedTerm());
+        assertEquals(0, first.request().getOffset());
+        assertEquals(4, first.request().getData().size());
+        assertFalse(first.request().getDone());
+
+        byte[] expected = store.saved.get(0).data();
+        java.io.ByteArrayOutputStream got = new java.io.ByteArrayOutputStream();
+        got.writeBytes(first.request().getData().toByteArray());
+        var sent = first;
+        while (!sent.request().getDone()) {
+            replySnapshot(sent, false, sent.request().getOffset() + sent.request().getData().size());
+            var next = lastSnapshotTo("n3");
+            assertEquals(sent.request().getOffset() + sent.request().getData().size(), next.request().getOffset(),
+                    "the next chunk goes as soon as the previous one is answered");
+            got.writeBytes(next.request().getData().toByteArray());
+            sent = next;
+        }
+        assertArrayEquals(expected, got.toByteArray());
+
+        replySnapshot(sent, true, 0);
+        int chunks = countSnapshotsTo("n3");
+        scheduler.advance(RaftConfig.defaults().heartbeatInterval().toMillis());
+
+        AppendEntriesRequest after = lastAppendTo("n3");
+        assertEquals(2, after.getPrevLogIndex(), "AppendEntries continue after the snapshot");
+        assertEquals(1, after.getPrevLogTerm());
+        assertEquals(chunks, countSnapshotsTo("n3"), "no more chunks");
+    }
+
+    @Test
+    void anUnansweredChunkIsSentAgainOnlyAfterTheMaximumElectionTimeout() throws Exception {
+        startLeaderWithCompactedLog();
+        int chunks = countSnapshotsTo("n3");
+        long heartbeat = RaftConfig.defaults().heartbeatInterval().toMillis();
+
+        scheduler.advance(heartbeat); // still in flight
+        assertEquals(chunks, countSnapshotsTo("n3"));
+        scheduler.advance(RaftConfig.defaults().electionTimeoutMax().toMillis());
+        assertEquals(chunks + 1, countSnapshotsTo("n3"));
+        assertEquals(0, lastSnapshotTo("n3").request().getOffset());
+    }
+
+    @Test
+    void aFailedChunkIsSentAgainOnTheNextHeartbeatFromWhereTheFollowerIs() throws Exception {
+        chunkBytes = 4;
+        startLeaderWithCompactedLog();
+        var first = lastSnapshotTo("n3");
+        replySnapshot(first, false, 4);
+        var second = lastSnapshotTo("n3");
+        second.reply().completeExceptionally(new java.io.IOException("lost"));
         scheduler.runPending();
-        replyAppend("n2", true, 2);
+        int chunks = countSnapshotsTo("n3");
+
+        scheduler.advance(RaftConfig.defaults().heartbeatInterval().toMillis());
+
+        assertEquals(chunks + 1, countSnapshotsTo("n3"));
+        assertEquals(4, lastSnapshotTo("n3").request().getOffset());
+    }
+
+    @Test
+    void anInstalledSnapshotCountsAsReplicationForTheCommitIndex() throws Exception {
+        startLeader(2);
+        // n2 and n3 both silent: the NOOP (1) and a write (2) are only on the leader.
+        CompletableFuture<Applied> write = node.propose(Command.put("a", bytes("1")));
+        scheduler.runPending();
+        assertFalse(write.isDone());
+        // n3 accepts entry 1 and 2 later; meanwhile nothing commits.
+        replyAppend("n3", true, 2);
+        assertTrue(write.isDone(), "a majority (n1, n3) has entry 2");
         writer.runAll();
         scheduler.runPending();
         assertEquals(2, raftLog.baseIndex());
-        int sentToN3 = countAppendsTo("n3");
 
-        scheduler.advance(RaftConfig.defaults().heartbeatInterval().toMillis()); // no exception on the Raft thread
+        scheduler.advance(RaftConfig.defaults().heartbeatInterval().toMillis()); // n2's nextIndex is 1: snapshot
+        var chunk = lastSnapshotTo("n2");
+        assertTrue(chunk.request().getDone());
+        replySnapshot(chunk, true, 0);
+        CompletableFuture<Applied> after = node.propose(Command.put("b", bytes("2")));
+        scheduler.runPending();
+        AppendEntriesRequest next = lastAppendTo("n2");
+        assertEquals(2, next.getPrevLogIndex(), "n2 continues after the snapshot");
+        replyAppend("n2", true, 3);
+        assertTrue(after.isDone(), "n2 counts for the majority again");
+    }
 
-        assertEquals(sentToN3, countAppendsTo("n3"), "nothing to send until InstallSnapshot exists");
-        assertEquals(Role.LEADER, node.status().role());
+    @Test
+    void aSnapshotResponseWithANewerTermMakesTheLeaderStepDown() throws Exception {
+        startLeaderWithCompactedLog();
+        var chunk = lastSnapshotTo("n3");
+        chunk.reply().complete(InstallSnapshotResponse.newBuilder().setTerm(chunk.request().getTerm() + 1).build());
+        scheduler.runPending();
+        assertEquals(Role.FOLLOWER, node.status().role());
+        assertEquals(chunk.request().getTerm() + 1, state.currentTerm());
+    }
+
+    // ---- InstallSnapshot: follower ----
+
+    @Test
+    void aFollowerInstallsASnapshotSentInChunksAndStartsItsLogAfterIt() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        byte[] data = snapshotOf("k", "v");
+        InstallSnapshotResponse r1 = installFrom("n2", 3, 10, 2, 0, java.util.Arrays.copyOfRange(data, 0, 5), false);
+        assertFalse(r1.getInstalled());
+        assertEquals(5, r1.getNextOffset());
+        assertEquals(0, node.commitIndex(), "nothing changes before the last chunk");
+
+        InstallSnapshotResponse r2 = installFrom("n2", 3, 10, 2, 5, java.util.Arrays.copyOfRange(data, 5, data.length), true);
+
+        assertTrue(r2.getInstalled());
+        assertEquals(3, r2.getTerm());
+        assertEquals(10, node.commitIndex());
+        assertEquals(10, node.lastApplied());
+        assertArrayEquals(bytes("v"), stateMachine.get("k").orElseThrow());
+        assertEquals(10, raftLog.baseIndex());
+        assertEquals(10, raftLog.lastIndex());
+        assertEquals(new Snapshot(10, 2, data), store.saved.get(0));
+        assertEquals(Optional.of("n2"), node.status().leaderId());
+        // The next AppendEntries continues after the snapshot.
+        assertTrue(appendFrom("n2", 3, 10, 2, 11, put(3, "x", "1")).getSuccess());
+        assertArrayEquals(bytes("1"), stateMachine.get("x").orElseThrow());
+    }
+
+    @Test
+    void aFollowerKeepsItsEntriesAfterTheSnapshotIfItHoldsTheSnapshotsLastEntry() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        appendFrom("n2", 1, 0, 0, 0,
+                put(1, "a", "1"), put(1, "b", "2"), put(1, "c", "3"), put(1, "d", "4"), put(1, "e", "5"));
+        byte[] state3 = stateAfter(put(1, "a", "1"), put(1, "b", "2"), put(1, "c", "3"));
+
+        assertTrue(installFrom("n2", 1, 3, 1, 0, state3, true).getInstalled());
+
+        assertEquals(3, raftLog.baseIndex());
+        assertEquals(5, raftLog.lastIndex(), "entries 4 and 5 match the leader's log up to 3: kept");
+        assertEquals(3, node.commitIndex());
+    }
+
+    /** Mutation check (DESIGN §7.3, step 3): a conflicting suffix must not survive a snapshot. */
+    @Test
+    void aFollowerDeletesItsWholeLogIfItsEntryAtTheSnapshotIndexHasAnotherTerm() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        appendFrom("n2", 1, 0, 0, 0,
+                put(1, "a", "1"), put(1, "b", "2"), put(1, "c", "stale"), put(1, "d", "stale"));
+        byte[] state3 = stateAfter(put(1, "a", "1"), put(1, "b", "2"), put(2, "c", "new"));
+
+        assertTrue(installFrom("n3", 2, 3, 2, 0, state3, true).getInstalled());
+
+        assertEquals(3, raftLog.baseIndex());
+        assertEquals(2, raftLog.baseTerm());
+        assertEquals(3, raftLog.lastIndex(), "entry 4 came after a conflicting entry 3: deleted");
+        assertArrayEquals(bytes("new"), stateMachine.get("c").orElseThrow());
+        // The leader of term 2 then sends its own entry 4 with prev (3, term 2), which must match.
+        assertTrue(appendFrom("n3", 2, 3, 2, 4, put(2, "d", "fresh")).getSuccess());
+        assertArrayEquals(bytes("fresh"), stateMachine.get("d").orElseThrow());
+    }
+
+    @Test
+    void chunksAtTheWrongOffsetOrOfAnotherSnapshotAreRefusedWithTheExpectedOffset() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        byte[] data = snapshotOf("k", "v");
+        installFrom("n2", 1, 10, 1, 0, java.util.Arrays.copyOfRange(data, 0, 4), false);
+
+        InstallSnapshotResponse gap = installFrom("n2", 1, 10, 1, 8, new byte[] {1}, false);
+        assertFalse(gap.getInstalled());
+        assertEquals(4, gap.getNextOffset());
+        InstallSnapshotResponse repeated = installFrom("n2", 1, 10, 1, 0, java.util.Arrays.copyOfRange(data, 0, 4), false);
+        assertEquals(4, repeated.getNextOffset(), "a repeated first chunk starts it again, with the same bytes");
+        InstallSnapshotResponse other = installFrom("n2", 1, 11, 1, 4, new byte[] {1}, false);
+        assertEquals(0, other.getNextOffset(), "a chunk of a snapshot it is not receiving: start from 0");
+
+        assertTrue(installFrom("n2", 1, 10, 1, 4, java.util.Arrays.copyOfRange(data, 4, data.length), true).getInstalled());
+        assertArrayEquals(bytes("v"), stateMachine.get("k").orElseThrow());
+    }
+
+    @Test
+    void aSnapshotFromAStaleLeaderIsRefusedAndChangesNothing() throws Exception {
+        state.advanceTerm(5);
+        startNode(List.of("n2", "n3"), 0);
+        InstallSnapshotResponse reply = installFrom("n2", 4, 10, 2, 0, snapshotOf("k", "v"), true);
+        assertFalse(reply.getInstalled());
+        assertEquals(5, reply.getTerm());
+        assertEquals(0, node.commitIndex());
+        assertTrue(store.saved.isEmpty());
+        assertTrue(node.status().leaderId().isEmpty());
+    }
+
+    @Test
+    void malformedSnapshotRequestsAreRefused() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        assertFalse(installFrom("n2", 1, 0, 0, 0, new byte[0], true).getInstalled(), "no index");
+        assertFalse(installFrom("n2", 1, 3, 0, 0, new byte[0], true).getInstalled(), "no term");
+        assertFalse(installFrom("n2", 1, 3, 2, 0, new byte[0], true).getInstalled(), "term after the leader's");
+        assertFalse(installFrom("", 1, 3, 1, 0, new byte[0], true).getInstalled(), "no leader");
+        assertTrue(store.saved.isEmpty());
+    }
+
+    @Test
+    void aSnapshotThatTheFollowersStateAlreadyCoversIsAcknowledgedWithoutChanges() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        appendFrom("n2", 1, 0, 0, 3, put(1, "a", "1"), put(1, "b", "2"), put(1, "c", "3"));
+        assertEquals(3, node.commitIndex());
+
+        assertTrue(installFrom("n2", 1, 2, 1, 0, snapshotOf("other", "x"), true).getInstalled());
+        assertTrue(store.saved.isEmpty());
+        assertEquals(0, raftLog.baseIndex());
+        assertTrue(stateMachine.get("other").isEmpty());
+    }
+
+    /** Mutation check (DESIGN §7.3, step 3): chunks from the leader keep the follower from starting an election. */
+    @Test
+    void snapshotChunksResetTheElectionTimer() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        byte[] data = new byte[64];
+        for (int i = 0; i < 10; i++) { // 10 × 100 ms, each well inside the 200 ms timeout
+            installFrom("n2", 1, 50, 1, i * 4L, java.util.Arrays.copyOfRange(data, i * 4, i * 4 + 4), false);
+            scheduler.advance(TIMEOUT / 2);
+            assertEquals(Role.FOLLOWER, node.status().role(), "after chunk " + i);
+        }
+        assertTrue(transport.requestVotes().isEmpty(), "no PreVote was sent");
+    }
+
+    @Test
+    void aFollowerWritingItsOwnSnapshotAsksForTheChunkAgainLater() throws Exception {
+        startNode(List.of("n2", "n3"), 2);
+        appendFrom("n2", 1, 0, 0, 2, put(1, "a", "1"), put(1, "b", "2"));
+        assertEquals(1, writer.pending(), "its own snapshot at 2 is being written");
+
+        InstallSnapshotResponse busy = installFrom("n2", 1, 10, 1, 0, snapshotOf("k", "v"), true);
+        assertFalse(busy.getInstalled());
+        assertEquals(0, busy.getNextOffset());
+
+        writer.runAll();
+        scheduler.runPending();
+        assertTrue(installFrom("n2", 1, 10, 1, 0, snapshotOf("k", "v"), true).getInstalled());
+        assertEquals(10, raftLog.baseIndex());
     }
 
     // ---- restarting from a snapshot ----
@@ -273,7 +502,7 @@ class RaftNodeSnapshotTest {
 
     private void startNode(List<String> peers, long threshold) {
         node = new RaftNode("n1", peers, state, raftLog, stateMachine, transport, scheduler, new FixedRandom(TIMEOUT),
-                RaftConfig.defaults().withSnapshotThreshold(threshold), store, writer);
+                RaftConfig.defaults().withSnapshotThreshold(threshold).withSnapshotChunkBytes(chunkBytes), store, writer);
         node.setStatusListener(new StatusListener() {
             @Override
             public void statusChanged(RaftStatus status) {}
@@ -285,6 +514,67 @@ class RaftNodeSnapshotTest {
         });
         node.start();
         scheduler.runPending();
+    }
+
+    /** A leader whose log is compacted up to 2 (its NOOP and one write, both on n2); n3 never answered. */
+    private void startLeaderWithCompactedLog() throws Exception {
+        startLeader(2);
+        replyAppend("n2", true, 1);
+        node.propose(Command.put("a", bytes("1")));
+        scheduler.runPending();
+        replyAppend("n2", true, 2);
+        writer.runAll();
+        scheduler.runPending();
+        assertEquals(2, raftLog.baseIndex());
+        scheduler.advance(RaftConfig.defaults().heartbeatInterval().toMillis());
+        assertTrue(countSnapshotsTo("n3") > 0, "n3 needs entry 1, which only the snapshot holds");
+    }
+
+    private InstallSnapshotResponse installFrom(String leader, long term, long index, long snapshotTerm, long offset,
+            byte[] data, boolean done) throws Exception {
+        CompletableFuture<InstallSnapshotResponse> reply = node.onInstallSnapshot(InstallSnapshotRequest.newBuilder()
+                .setTerm(term).setLeaderId(leader)
+                .setLastIncludedIndex(index).setLastIncludedTerm(snapshotTerm)
+                .setOffset(offset).setData(com.google.protobuf.ByteString.copyFrom(data)).setDone(done)
+                .build());
+        scheduler.runPending();
+        assertTrue(reply.isDone());
+        return reply.get();
+    }
+
+    private InMemoryTransport.Sent<InstallSnapshotRequest, InstallSnapshotResponse> lastSnapshotTo(String peer) {
+        return transport.installSnapshots().reversed().stream()
+                .filter(s -> s.peerId().equals(peer))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No InstallSnapshot sent to " + peer));
+    }
+
+    private int countSnapshotsTo(String peer) {
+        return (int) transport.installSnapshots().stream().filter(s -> s.peerId().equals(peer)).count();
+    }
+
+    private void replySnapshot(InMemoryTransport.Sent<InstallSnapshotRequest, InstallSnapshotResponse> sent,
+            boolean installed, long nextOffset) {
+        sent.reply().complete(InstallSnapshotResponse.newBuilder()
+                .setTerm(sent.request().getTerm()).setInstalled(installed).setNextOffset(nextOffset).build());
+        scheduler.runPending();
+    }
+
+    private AppendEntriesRequest lastAppendTo(String peer) {
+        return transport.appendEntries().reversed().stream()
+                .filter(s -> s.peerId().equals(peer))
+                .findFirst()
+                .orElseThrow()
+                .request();
+    }
+
+    /** The snapshot encoding of applying {@code entries} at indexes 1, 2, ... */
+    private static byte[] stateAfter(Entry... entries) {
+        KvStateMachine sm = new KvStateMachine();
+        for (int i = 0; i < entries.length; i++) {
+            sm.apply(EntryCodec.fromProto(i + 1, entries[i]));
+        }
+        return sm.snapshot().encode();
     }
 
     private void startSingleNode(long threshold) {

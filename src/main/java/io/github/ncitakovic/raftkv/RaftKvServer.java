@@ -41,7 +41,7 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code RAFTKV_NODE_ID}: this node's ID (required with {@code RAFTKV_PEERS})
  *   <li>{@code RAFTKV_RAFT_PORT}: node-to-node gRPC port (default 50052)
  *   <li>{@code RAFTKV_SNAPSHOT_THRESHOLD}: take a snapshot every this many applied entries and delete
- *       the log entries it covers (default 0 = never)
+ *       the log entries it covers (default 10 000; 0 = never)
  * </ul>
  *
  * <p>Every write goes through the Raft log and is acknowledged once a majority stores it; every read
@@ -57,6 +57,8 @@ public final class RaftKvServer {
     static final Duration CLIENT_TIMEOUT = Duration.ofSeconds(5);
     /** The milestone-1 log. It has no terms, so it cannot become the Raft log; it is kept, not read. */
     static final String MILESTONE_1_LOG = "raftkv.log";
+    /** Snapshot every 10 000 applied entries unless {@code RAFTKV_SNAPSHOT_THRESHOLD} says otherwise. */
+    static final String DEFAULT_SNAPSHOT_THRESHOLD = "10000";
 
     private final Server server;
     private final Optional<Server> raftServer; // node-to-node service; none for a single node
@@ -167,7 +169,7 @@ public final class RaftKvServer {
             log.info("Starting node {} with peers {}", cluster.nodeId(), cluster.peers());
         }
 
-        long snapshotThreshold = snapshotThreshold(env("RAFTKV_SNAPSHOT_THRESHOLD", "0"));
+        long snapshotThreshold = snapshotThreshold(env("RAFTKV_SNAPSHOT_THRESHOLD", DEFAULT_SNAPSHOT_THRESHOLD));
         RaftKvServer node = new RaftKvServer(port, dataDir, cluster, snapshotThreshold);
         node.start();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

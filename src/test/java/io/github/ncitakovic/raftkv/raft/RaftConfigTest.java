@@ -26,6 +26,16 @@ class RaftConfigTest {
     }
 
     @Test
+    void snapshotChunksAreOneMebibyteUnlessSetAndNeverEmpty() {
+        assertEquals(1024 * 1024, RaftConfig.defaults().snapshotChunkBytes());
+        RaftConfig config = RaftConfig.defaults().withSnapshotThreshold(7).withSnapshotChunkBytes(16);
+        assertEquals(16, config.snapshotChunkBytes());
+        assertEquals(7, config.snapshotThreshold());
+        assertEquals(16, config.withSnapshotThreshold(9).snapshotChunkBytes());
+        assertThrows(IllegalArgumentException.class, () -> RaftConfig.defaults().withSnapshotChunkBytes(0));
+    }
+
+    @Test
     void rejectsTimingsThatWouldCauseNeedlessElections() {
         Duration ms50 = Duration.ofMillis(50);
         Duration ms150 = Duration.ofMillis(150);

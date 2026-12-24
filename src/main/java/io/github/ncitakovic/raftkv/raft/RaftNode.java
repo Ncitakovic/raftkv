@@ -1,7 +1,10 @@
 package io.github.ncitakovic.raftkv.raft;
 
+import com.google.protobuf.ByteString;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import io.github.ncitakovic.raftkv.log.Command;
@@ -79,6 +82,14 @@ import org.slf4j.LoggerFactory;
  * latest snapshot is loaded first: the state machine is restored from it and the commit index starts
  * at its index, since it holds only committed entries.
  *
+ * <p><b>InstallSnapshot</b> (§7). A follower whose {@code nextIndex} is at or below the leader's log
+ * base needs entries the leader no longer has: the leader sends its latest snapshot instead, in
+ * chunks, one at a time (the next goes when the previous is answered; an unanswered one is sent again
+ * after {@code electionTimeoutMax}). The follower checks the term and resets its election timer as for
+ * an {@code AppendEntries}, saves the snapshot, keeps its log after the snapshot only if its own entry
+ * at the snapshot's index has the snapshot's term (Log Matching: then everything before is the same
+ * too) and otherwise deletes the whole log, and restores its state machine from it.
+ *
  * <p><b>One thread.</b> All state is read and changed only by tasks on the {@link Scheduler}, which
  * runs them one at a time. Incoming RPCs, proposals and transport responses are handed to that
  * thread; nothing here needs a lock. {@link #status()} is a snapshot published for other threads.
@@ -140,6 +151,24 @@ public final class RaftNode {
     private final List<PendingRead> pendingReads = new ArrayList<>();
 
     private record PendingRead(long readIndex, long afterSeq, CompletableFuture<Long> result) {}
+
+    // Snapshots: the latest one, kept in memory for InstallSnapshot (null = none yet); per follower,
+    // the transfer in progress (leader only); and the chunks of one being received (follower).
+    private Snapshot latestSnapshot;
+    private final Map<String, SnapshotTransfer> transfers = new HashMap<>();
+    private final SnapshotReceiver snapshotReceiver = new SnapshotReceiver();
+
+    /** A snapshot being sent to one follower: the next offset to send, and the last chunk in flight. */
+    private static final class SnapshotTransfer {
+        final Snapshot snapshot;
+        int offset;
+        boolean inFlight;
+        long sentAtMs;
+
+        SnapshotTransfer(Snapshot snapshot) {
+            this.snapshot = snapshot;
+        }
+    }
 
     private volatile RaftStatus status;
     private volatile StatusListener statusListener = StatusListener.NONE;
@@ -292,6 +321,7 @@ public final class RaftNode {
         commitIndex = index;
         lastApplied = index;
         snapshotIndex = index;
+        latestSnapshot = snapshot;
         publishedSnapshotIndex = index;
         publishedCommitIndex = index;
         publishedLastApplied = index;
@@ -315,8 +345,9 @@ public final class RaftNode {
             snapshotWriter.execute(() -> {
                 Runnable then;
                 try {
-                    snapshots.save(new Snapshot(index, term, encoder.encode()));
-                    then = () -> onSnapshotSaved(index, term);
+                    Snapshot snapshot = new Snapshot(index, term, encoder.encode());
+                    snapshots.save(snapshot);
+                    then = () -> onSnapshotSaved(snapshot);
                 } catch (IOException | RuntimeException e) {
                     then = () -> onSnapshotFailed(e);
                 }
@@ -333,16 +364,20 @@ public final class RaftNode {
         }
     }
 
-    /** The snapshot at {@code index} is durable: the log entries it covers can go. */
-    private void onSnapshotSaved(long index, long term) {
+    /** {@code snapshot} is durable: the log entries it covers can go. */
+    private void onSnapshotSaved(Snapshot snapshot) {
         snapshotInProgress = false;
         if (stopped) {
             return;
         }
-        snapshotIndex = Math.max(snapshotIndex, index);
+        if (snapshot.lastIncludedIndex() <= snapshotIndex) {
+            return; // a newer snapshot was installed from the leader meanwhile
+        }
+        snapshotIndex = snapshot.lastIncludedIndex();
+        latestSnapshot = snapshot;
         publishedSnapshotIndex = snapshotIndex;
         try {
-            raftLog.compactUpTo(index, term);
+            raftLog.compactUpTo(snapshot.lastIncludedIndex(), snapshot.lastIncludedTerm());
         } catch (IOException | RuntimeException e) {
             failStop(e);
             return;
@@ -517,6 +552,89 @@ public final class RaftNode {
         return reply;
     }
 
+    /** Handles an InstallSnapshot chunk from a leader on the Raft thread; fails like {@link #onRequestVote}. */
+    public CompletableFuture<InstallSnapshotResponse> onInstallSnapshot(InstallSnapshotRequest request) {
+        Objects.requireNonNull(request, "request");
+        CompletableFuture<InstallSnapshotResponse> reply = new CompletableFuture<>();
+        scheduler.execute(() -> {
+            if (!running(reply)) {
+                return;
+            }
+            try {
+                reply.complete(handleInstallSnapshot(request));
+            } catch (IOException | RuntimeException e) {
+                failStop(e);
+                reply.completeExceptionally(e);
+            }
+        });
+        return reply;
+    }
+
+    private InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) throws IOException {
+        // Malformed or from a deposed leader: refuse with our term, change nothing (as for AppendEntries).
+        if (request.getTerm() < 1 || request.getLeaderId().isBlank() || request.getTerm() < state.currentTerm()
+                || request.getLastIncludedIndex() < 1 || request.getLastIncludedTerm() < 1
+                || request.getLastIncludedTerm() > request.getTerm()) {
+            return installSnapshotReply(false, 0);
+        }
+        if (request.getTerm() > state.currentTerm()) {
+            state.advanceTerm(request.getTerm());
+        }
+        heardFromLeader = true;
+        lastLeaderContactMs = scheduler.nowMillis();
+        resetElectionTimer();
+        becomeFollower(request.getLeaderId());
+
+        if (request.getLastIncludedIndex() <= commitIndex) {
+            // Our state already holds everything it covers (committed entries match every leader).
+            snapshotReceiver.clear();
+            return installSnapshotReply(true, 0);
+        }
+        if (snapshotInProgress) {
+            // Our own snapshot is being written to the same file; take this chunk again later.
+            return installSnapshotReply(false, snapshotReceiver.expectedOffset(request));
+        }
+        Optional<Snapshot> complete = snapshotReceiver.accept(request);
+        if (complete.isEmpty()) {
+            return installSnapshotReply(false, snapshotReceiver.expectedOffset(request));
+        }
+        installSnapshot(complete.get());
+        return installSnapshotReply(true, 0);
+    }
+
+    /**
+     * Replaces this follower's state with {@code snapshot}, which is past its commit index. The
+     * snapshot is saved before the log changes, as when taking one, so a crash leaves a state that
+     * {@link #recoverFromSnapshot} can use.
+     */
+    private void installSnapshot(Snapshot snapshot) throws IOException {
+        long index = snapshot.lastIncludedIndex();
+        long term = snapshot.lastIncludedTerm();
+        snapshots.save(snapshot);
+        if (raftLog.lastIndex() >= index && raftLog.termAt(index) == term) {
+            raftLog.compactUpTo(index, term); // the entries after it may be the leader's too: keep them
+        } else {
+            raftLog.resetTo(index, term);
+        }
+        stateMachine.restore(index, snapshot.data());
+        commitIndex = index;
+        lastApplied = index;
+        snapshotIndex = index;
+        latestSnapshot = snapshot;
+        publishedCommitIndex = index;
+        publishedLastApplied = index;
+        publishedSnapshotIndex = index;
+        log.info("node {} installed {} from leader {}", selfId, snapshot, leaderId);
+    }
+
+    private InstallSnapshotResponse installSnapshotReply(boolean installed, long nextOffset) {
+        return InstallSnapshotResponse.newBuilder()
+                .setTerm(state.currentTerm())
+                .setInstalled(installed)
+                .setNextOffset(nextOffset)
+                .build();
+    }
+
     private RequestVoteResponse handleRequestVote(RequestVoteRequest request) throws IOException {
         if (request.getPreVote()) {
             // A PreVote changes nothing here: no term, no vote, no role, and the timer keeps running.
@@ -599,6 +717,7 @@ public final class RaftNode {
         if (previous == Role.LEADER) {
             nextIndex.clear();
             matchIndex.clear();
+            transfers.clear();
             failPending("node " + selfId + " stepped down before the entry was committed");
             failReads(new NotLeaderException(selfId, Optional.ofNullable(newLeaderId)));
         }
@@ -678,6 +797,7 @@ public final class RaftNode {
         role = Role.LEADER;
         leaderId = selfId;
         votesReceived.clear();
+        transfers.clear();
         cancelElectionTimer();
         for (String peer : peerIds) {
             nextIndex.put(peer, raftLog.lastIndex() + 1);
@@ -755,11 +875,10 @@ public final class RaftNode {
         long term = state.currentTerm();
         long next = nextIndex.get(peer);
         if (next <= raftLog.baseIndex()) {
-            // The entries this follower needs are in the snapshot. Until InstallSnapshot exists (step 3
-            // of milestone 6) it cannot catch up; snapshots are off by default until then.
-            log.debug("node {}: {} needs entry {}, compacted into the snapshot", selfId, peer, next);
+            sendSnapshotChunk(peer); // the entries it needs are only in the snapshot now
             return;
         }
+        transfers.remove(peer);
         long prev = next - 1;
         AppendEntriesRequest.Builder request = AppendEntriesRequest.newBuilder()
                 .setTerm(term)
@@ -822,6 +941,97 @@ public final class RaftNode {
             }
         } else {
             log.warn("node {}: {} rejected an AppendEntries of term {} as malformed", selfId, peer, requestTerm);
+        }
+    }
+
+    /**
+     * Sends {@code peer} the next chunk of the snapshot it needs. One chunk is in flight at a time;
+     * heartbeats send it again only once it has gone unanswered for {@code electionTimeoutMax}.
+     */
+    private void sendSnapshotChunk(String peer) {
+        if (latestSnapshot == null) {
+            throw new IllegalStateException("Log compacted up to " + raftLog.baseIndex() + " without a snapshot");
+        }
+        SnapshotTransfer transfer = transfers.get(peer);
+        if (transfer == null || (transfer.offset == 0 && !transfer.inFlight && transfer.snapshot != latestSnapshot)) {
+            transfer = new SnapshotTransfer(latestSnapshot);
+            transfers.put(peer, transfer);
+        }
+        long now = scheduler.nowMillis();
+        if (transfer.inFlight && now - transfer.sentAtMs < config.electionTimeoutMax().toMillis()) {
+            return;
+        }
+        Snapshot snapshot = transfer.snapshot;
+        int offset = transfer.offset;
+        int length = Math.min(config.snapshotChunkBytes(), snapshot.size() - offset);
+        boolean done = offset + length == snapshot.size();
+        long term = state.currentTerm();
+        InstallSnapshotRequest request = InstallSnapshotRequest.newBuilder()
+                .setTerm(term)
+                .setLeaderId(selfId)
+                .setLastIncludedIndex(snapshot.lastIncludedIndex())
+                .setLastIncludedTerm(snapshot.lastIncludedTerm())
+                .setOffset(offset)
+                .setData(ByteString.copyFrom(snapshot.chunk(offset, length)))
+                .setDone(done)
+                .build();
+        transfer.inFlight = true;
+        transfer.sentAtMs = now;
+        long seq = ++requestSeq;
+        send(() -> transport.installSnapshot(peer, request),
+                (response, error) -> onInstallSnapshotResponse(peer, term, seq, snapshot, offset + length, response, error));
+    }
+
+    private void onInstallSnapshotResponse(String peer, long requestTerm, long seq, Snapshot sent, int sentUpTo,
+            InstallSnapshotResponse response, Throwable error) {
+        if (stopped) {
+            return;
+        }
+        SnapshotTransfer transfer = transfers.get(peer);
+        boolean current = transfer != null && transfer.snapshot == sent;
+        if (error != null) {
+            if (current) {
+                transfer.inFlight = false; // the next heartbeat sends it again
+            }
+            log.debug("node {}: InstallSnapshot to {} failed: {}", selfId, peer, error.toString());
+            return;
+        }
+        try {
+            if (stepDownIfNewerTerm(response.getTerm())) {
+                return;
+            }
+        } catch (IOException e) {
+            failStop(e);
+            return;
+        }
+        if (role != Role.LEADER || state.currentTerm() != requestTerm) {
+            return;
+        }
+        answeredSeq.merge(peer, seq, Math::max);
+        confirmReads();
+        if (response.getInstalled()) {
+            if (current) {
+                transfers.remove(peer);
+            }
+            long index = sent.lastIncludedIndex();
+            if (index > matchIndex.get(peer)) {
+                matchIndex.put(peer, index);
+                advanceCommitIndex();
+            }
+            nextIndex.put(peer, Math.max(nextIndex.get(peer), index + 1));
+            if (role == Role.LEADER && nextIndex.get(peer) <= raftLog.lastIndex()) {
+                sendAppendEntries(peer);
+            }
+            return;
+        }
+        if (!current) {
+            return; // an answer about a snapshot this leader no longer sends
+        }
+        transfer.inFlight = false;
+        long wanted = response.getNextOffset();
+        transfer.offset = wanted >= 0 && wanted <= sent.size() ? (int) wanted : 0;
+        if (wanted == sentUpTo && wanted < sent.size()) {
+            sendSnapshotChunk(peer); // the chunk arrived: send the next at once
         }
     }
 

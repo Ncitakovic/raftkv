@@ -2,6 +2,8 @@ package io.github.ncitakovic.raftkv.server;
 
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RaftGrpc;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
@@ -60,6 +62,8 @@ public final class GrpcRaftTransport implements RaftTransport, AutoCloseable {
 
     /** How long a peer may fail before its channel is replaced. */
     public static final Duration RECONNECT_AFTER = Duration.ofSeconds(1);
+    /** Deadline of one InstallSnapshot chunk. */
+    public static final Duration SNAPSHOT_CALL_TIMEOUT = Duration.ofSeconds(2);
 
     private final Map<String, Peer> peers;
     private final Duration callTimeout;
@@ -104,15 +108,26 @@ public final class GrpcRaftTransport implements RaftTransport, AutoCloseable {
 
     @Override
     public CompletableFuture<RequestVoteResponse> requestVote(String peerId, RequestVoteRequest request) {
-        return call(peerId, (stub, responses) -> stub.requestVote(request, responses));
+        return call(peerId, callTimeout, (stub, responses) -> stub.requestVote(request, responses));
     }
 
     @Override
     public CompletableFuture<AppendEntriesResponse> appendEntries(String peerId, AppendEntriesRequest request) {
-        return call(peerId, (stub, responses) -> stub.appendEntries(request, responses));
+        return call(peerId, callTimeout, (stub, responses) -> stub.appendEntries(request, responses));
     }
 
-    private <R> CompletableFuture<R> call(String peerId, BiConsumer<RaftGrpc.RaftStub, StreamObserver<R>> rpc) {
+    /**
+     * A chunk of up to 1 MiB may take longer than a heartbeat-sized call, so it gets
+     * {@link #SNAPSHOT_CALL_TIMEOUT} or the normal deadline, whichever is longer.
+     */
+    @Override
+    public CompletableFuture<InstallSnapshotResponse> installSnapshot(String peerId, InstallSnapshotRequest request) {
+        Duration timeout = callTimeout.compareTo(SNAPSHOT_CALL_TIMEOUT) > 0 ? callTimeout : SNAPSHOT_CALL_TIMEOUT;
+        return call(peerId, timeout, (stub, responses) -> stub.installSnapshot(request, responses));
+    }
+
+    private <R> CompletableFuture<R> call(String peerId, Duration timeout,
+            BiConsumer<RaftGrpc.RaftStub, StreamObserver<R>> rpc) {
         Peer peer = peers.get(peerId);
         if (peer == null) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Unknown peer " + peerId));
@@ -120,7 +135,7 @@ public final class GrpcRaftTransport implements RaftTransport, AutoCloseable {
         ManagedChannel channel = peer.channel();
         CompletableFuture<R> result = new CompletableFuture<>();
         RaftGrpc.RaftStub stub = RaftGrpc.newStub(channel)
-                .withDeadlineAfter(callTimeout.toNanos(), TimeUnit.NANOSECONDS);
+                .withDeadlineAfter(timeout.toNanos(), TimeUnit.NANOSECONDS);
         rpc.accept(stub, new StreamObserver<>() {
             @Override
             public void onNext(R response) {

@@ -17,6 +17,10 @@ service Raft {
   // Sent by the leader to replicate log entries and, with no entries, as a heartbeat that
   // asserts its leadership (Raft paper §5.3).
   rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+
+  // Sent by the leader, in chunks, to a follower that needs entries the leader has already replaced
+  // with a snapshot (Raft paper §7). Term rules and the election timer are as for AppendEntries.
+  rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
 }
 
 message RequestVoteRequest {
@@ -139,4 +143,44 @@ message AppendEntriesResponse {
   // follower's term at prev_log_index, so a whole conflicting term is skipped in one round trip
   // instead of one entry at a time. 0 when the request was rejected for its term.
   uint64 conflict_index = 4;
+}
+
+message InstallSnapshotRequest {
+  // The leader's current term. Checked exactly like AppendEntriesRequest.term.
+  uint64 term = 1;
+
+  // ID of the leader sending the snapshot, so the follower knows its leader (and can redirect clients).
+  string leader_id = 2;
+
+  // The snapshot covers every entry up to and including this index, and replaces them.
+  // Needed so the follower knows which log entries it may delete, and where its log continues.
+  uint64 last_included_index = 3;
+
+  // Term of the entry at last_included_index.
+  // Needed for the consistency check of the next AppendEntries (prev_log_term at that index), and
+  // to decide whether the follower's own entry there is the same one (then its later entries stay).
+  uint64 last_included_term = 4;
+
+  // Position of `data` in the snapshot. Chunks are sent in order; a follower accepts a chunk only at
+  // the offset it expects (the bytes it holds so far) and otherwise says where it is.
+  uint64 offset = 5;
+
+  // The chunk itself: at most a fixed chunk size (1 MiB), so a message stays under gRPC's limit.
+  bytes data = 6;
+
+  // True on the last chunk: the follower then has the whole snapshot and installs it.
+  bool done = 7;
+}
+
+message InstallSnapshotResponse {
+  // The follower's currentTerm after processing the request, so a deposed leader steps down.
+  uint64 term = 1;
+
+  // True once the follower holds the snapshot's state: it installed it, or its state already
+  // covered last_included_index. The leader then continues with AppendEntries after that index.
+  bool installed = 2;
+
+  // When not installed: the offset of the next chunk the follower wants (0 = start again).
+  // Needed so a lost, repeated or reordered chunk costs a resend, not a broken snapshot.
+  uint64 next_offset = 3;
 }

@@ -30,6 +30,12 @@ public record Snapshot(long lastIncludedIndex, long lastIncludedTerm, byte[] dat
         return data.clone();
     }
 
+    /** A copy of {@code length} bytes of {@code data} from {@code offset}, without copying the rest. */
+    public byte[] chunk(int offset, int length) {
+        Objects.checkFromIndexSize(offset, length, data.length);
+        return Arrays.copyOfRange(data, offset, offset + length);
+    }
+
     /** Size of {@code data} in bytes, without copying it. */
     public int size() {
         return data.length;
