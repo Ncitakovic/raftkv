@@ -28,6 +28,7 @@ public final class HealthReporter implements StatusListener {
     public static final String READINESS = "raftkv-quorum";
 
     private final HealthStatusManager health;
+    private boolean stopped; // guarded by this
 
     public HealthReporter(HealthStatusManager health) {
         this.health = Objects.requireNonNull(health, "health");
@@ -35,9 +36,15 @@ public final class HealthReporter implements StatusListener {
         health.setStatus(READINESS, ServingStatus.NOT_SERVING);
     }
 
-    /** The servers are listening: the process is alive. */
-    public void serverStarted() {
-        health.setStatus(LIVENESS, ServingStatus.SERVING);
+    /**
+     * The servers are listening: the process is alive, unless the node has already stopped. This is
+     * called on the main thread, and a node that fails while it starts (e.g. on an unreadable
+     * snapshot) may stop on the Raft thread first; it must stay {@code NOT_SERVING}.
+     */
+    public synchronized void serverStarted() {
+        if (!stopped) {
+            health.setStatus(LIVENESS, ServingStatus.SERVING);
+        }
     }
 
     /** Whether a node with this status is part of a working cluster. */
@@ -51,7 +58,8 @@ public final class HealthReporter implements StatusListener {
     }
 
     @Override
-    public void stopped() {
+    public synchronized void stopped() {
+        stopped = true;
         health.setStatus(READINESS, ServingStatus.NOT_SERVING);
         health.setStatus(LIVENESS, ServingStatus.NOT_SERVING);
     }

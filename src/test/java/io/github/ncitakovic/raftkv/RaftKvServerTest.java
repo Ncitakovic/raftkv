@@ -20,11 +20,13 @@ import io.github.ncitakovic.raftkv.server.HealthReporter;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.health.v1.HealthCheckRequest;
+import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
 import io.grpc.health.v1.HealthGrpc;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -182,6 +184,28 @@ class RaftKvServerTest {
         ManagedChannel channel = channel(server);
         try {
             assertEquals(ServingStatus.SERVING, health(channel, HealthReporter.LIVENESS));
+            assertEquals(ServingStatus.NOT_SERVING, health(channel, HealthReporter.READINESS));
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            server.stop();
+        }
+    }
+
+    @Test
+    void nodeThatCannotLoadItsSnapshotIsNotAlive() throws Exception {
+        Files.writeString(dataDir.resolve("snapshot"), "not a snapshot");
+        RaftKvServer server = new RaftKvServer(0, dataDir, SINGLE);
+        server.start(); // the servers listen, but the node stops itself while it recovers
+        ManagedChannel channel = channel(server);
+        try {
+            // Watch, not Check: the node may stop just before or just after the server is up.
+            Iterator<HealthCheckResponse> liveness = HealthGrpc.newBlockingStub(channel)
+                    .withDeadlineAfter(10, TimeUnit.SECONDS)
+                    .watch(HealthCheckRequest.newBuilder().setService(HealthReporter.LIVENESS).build());
+            while (liveness.next().getStatus() != ServingStatus.NOT_SERVING) {
+                // still alive: wait for the next change (the deadline ends the wait)
+            }
+            assertEquals(ServingStatus.NOT_SERVING, health(channel, HealthReporter.LIVENESS));
             assertEquals(ServingStatus.NOT_SERVING, health(channel, HealthReporter.READINESS));
         } finally {
             channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
