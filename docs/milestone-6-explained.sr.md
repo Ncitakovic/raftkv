@@ -135,7 +135,7 @@ Dodatno, simulacija posle svakog koraka proverava da je **svako vraćeno stanje*
   - Docker chaos i Kubernetes testovi sada rade sa pragom 50 i proveravaju da je **svaka runda napravila snapshot**:
     - Docker, lokalno: **11 uzastopnih pokretanja, 66/66 rundi zeleno**. U pokretanju sa detaljnim izveštajem svaka runda je imala bar jedan `InstallSnapshot` (ukupno 13);
     - Kubernetes (kind), lokalno: **10 uzastopnih pokretanja, 50/50 rundi zeleno**. Period bez potvrđenog upisa je isti kao u milestone-u 5 (obrisan leader 0,33–0,70 s, svi podovi 4,4–5,1 s);
-    - na CI-ju: ⟨CI⟩.
+    - na CI-ju (Linux): **10 uzastopnih Docker pokretanja (60/60 rundi) i 10 uzastopnih Kubernetes pokretanja (50/50 rundi), sve zeleno**. U **svakoj** od 60 Docker rundi bio je bar jedan `InstallSnapshot`. Na Kubernetes-u: obrisan leader 0,25–0,68 s bez potvrđenog upisa, svi podovi obrisani 2,9–3,4 s.
 - **Group commit radi jedan `fsync` po batch-u** (test broji `fsync`-ove: 5 predloga, 1 `fsync`) i ne menja ono što klijenti vide.
 - **Testovi hvataju greške** (mutacije, nisu commit-ovane):
 
