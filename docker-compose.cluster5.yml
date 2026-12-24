@@ -1,0 +1,83 @@
+# A 5-node RaftKV cluster: tolerates two failed nodes (a majority is 3 of 5).
+#
+#   docker compose -f docker-compose.cluster5.yml up --build
+#
+# Same layout as docker-compose.cluster.yml: each node has its own data volume; nodes talk on port
+# 50052; the client API is published on the host as 50051 (a), 50061 (b), 50071 (c), 50081 (d) and
+# 50091 (e). Only the leader serves clients; a follower answers FAILED_PRECONDITION with the
+# leader's ID in the raftkv-leader-id trailer. The benchmarks (docs/BENCHMARKS.md) start their own
+# clusters through Testcontainers; this file is for trying a 5-node cluster by hand.
+
+x-raftkv: &raftkv
+  # No shared image tag: parallel builds of one tag collide. The layers are shared by the cache.
+  build: .
+  environment: &env
+    RAFTKV_RAFT_PORT: "50052"
+
+services:
+  raftkv-a:
+    <<: *raftkv
+    container_name: raftkv-a
+    environment:
+      <<: *env
+      RAFTKV_NODE_ID: a
+      RAFTKV_PEERS: b=raftkv-b:50052,c=raftkv-c:50052,d=raftkv-d:50052,e=raftkv-e:50052
+    ports:
+      - "50051:50051"
+    volumes:
+      - raftkv-a-data:/var/lib/raftkv
+
+  raftkv-b:
+    <<: *raftkv
+    container_name: raftkv-b
+    environment:
+      <<: *env
+      RAFTKV_NODE_ID: b
+      RAFTKV_PEERS: a=raftkv-a:50052,c=raftkv-c:50052,d=raftkv-d:50052,e=raftkv-e:50052
+    ports:
+      - "50061:50051"
+    volumes:
+      - raftkv-b-data:/var/lib/raftkv
+
+  raftkv-c:
+    <<: *raftkv
+    container_name: raftkv-c
+    environment:
+      <<: *env
+      RAFTKV_NODE_ID: c
+      RAFTKV_PEERS: a=raftkv-a:50052,b=raftkv-b:50052,d=raftkv-d:50052,e=raftkv-e:50052
+    ports:
+      - "50071:50051"
+    volumes:
+      - raftkv-c-data:/var/lib/raftkv
+
+  raftkv-d:
+    <<: *raftkv
+    container_name: raftkv-d
+    environment:
+      <<: *env
+      RAFTKV_NODE_ID: d
+      RAFTKV_PEERS: a=raftkv-a:50052,b=raftkv-b:50052,c=raftkv-c:50052,e=raftkv-e:50052
+    ports:
+      - "50081:50051"
+    volumes:
+      - raftkv-d-data:/var/lib/raftkv
+
+  raftkv-e:
+    <<: *raftkv
+    container_name: raftkv-e
+    environment:
+      <<: *env
+      RAFTKV_NODE_ID: e
+      RAFTKV_PEERS: a=raftkv-a:50052,b=raftkv-b:50052,c=raftkv-c:50052,d=raftkv-d:50052
+    ports:
+      - "50091:50051"
+    volumes:
+      - raftkv-e-data:/var/lib/raftkv
+
+volumes:
+  raftkv-a-data:
+  raftkv-b-data:
+  raftkv-c-data:
+  raftkv-d-data:
+  raftkv-e-data:

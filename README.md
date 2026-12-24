@@ -17,6 +17,7 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 - **Linearizable reads (ReadIndex)**: `Get` is answered by the leader only after a majority confirms it still leads, and only once it has committed an entry of its own term, so a deposed leader never serves stale data.
 - **Docker chaos tests**: a real 3-node cluster in containers (Testcontainers); the leader or a random node is killed, paused or cut off from its peers while concurrent clients write and read over gRPC. Every round's history must be linearizable, every acknowledged write readable, and the nodes' logs identical. They run in their own CI job; 10 runs in a row passed both locally and on CI.
 - **Kubernetes**: a StatefulSet with a volume per pod, gRPC liveness and readiness probes (ready = part of a quorum), a PodDisruptionBudget and the "restricted" Pod Security Standard. On kind, a test suite deletes the leader pod, a random pod and all pods at once, rolls a restart through the cluster and drains the leader's node, while concurrent clients write and read; every round's history must be linearizable and no acknowledged write may be lost. It runs in its own CI job.
+- **Benchmarks** ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)): a load tool (`./mvnw verify -Pbench`) against 1-, 3- and 5-node clusters in Docker. Group commit gives about 8× more writes per second on one node and about 4× on three and five nodes. Failover takes a median of about 0.5 s, from killing the leader to the first acknowledged write. These are relative numbers from Docker Desktop on Windows.
 - **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services. Health has two checks: `""` (liveness: the process runs; `NOT_SERVING` after a fail-stop) and `raftkv-quorum` (readiness: the node leads or knows the leader of its term).
 - **Durable Raft log**: entries are checksummed and `fsync`'d before a node acknowledges them. On startup a torn or corrupted tail (from a crash mid-write) is detected by CRC32 and cut; anything a crash cannot produce refuses to open instead of losing data.
 - **One code path**: without peers, a node is a one-member Raft cluster: same log, same commit and read path, with a majority of one.
@@ -129,6 +130,10 @@ grpcurl -plaintext -d '{"key":"x"}' localhost:50061 raftkv.v1.KeyValue/Get
 
 CI runs the suite once on every push and pull request (job `chaos`). For a longer run: Actions → CI → Run workflow, with `runs` set to how many times in a row.
 
+### Benchmarks (Docker)
+
+`./mvnw verify -Pbench -Dtest=LatenciesTest -Dsurefire.failIfNoSpecifiedTests=false` measures `Put` and `Get` throughput and latency for 1, 3 and 5 nodes, with group commit off and on, and the failover time of a 3-node cluster. It runs by hand, never on CI, and writes its results to `target/benchmarks/`. Method, results and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). A 5-node cluster to try by hand: `docker compose -f docker-compose.cluster5.yml up --build`.
+
 A walk-through of milestone 4 in Serbian: [docs/milestone-4-explained.sr.md](docs/milestone-4-explained.sr.md).
 
 ## Run on Kubernetes (kind)
@@ -188,7 +193,7 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | ✅ Done |
-| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (step 4 of 6 done) |
+| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (step 5 of 6 done) |
 
 ## License
 
