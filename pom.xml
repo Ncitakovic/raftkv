@@ -186,6 +186,36 @@
             </build>
         </profile>
         <!--
+          ./mvnw verify -Pbench: after the normal build and tests, runs BenchmarkIT (throughput, latency
+          and failover of 1-, 3- and 5-node clusters in Docker, built from target/raftkv.jar). By hand
+          only, never on CI; results in target/benchmarks/. Needs Docker. Settings: docs/BENCHMARKS.md.
+        -->
+        <profile>
+            <id>bench</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>3.5.2</version>
+                        <configuration>
+                            <includes>
+                                <include>**/BenchmarkIT.java</include>
+                            </includes>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
           ./mvnw verify -Pk8s: after the normal build and tests, runs KubernetesIT against the RaftKV
           StatefulSet on a running cluster (deploy/kind/up.sh first). Needs kubectl; the context is
           -Dk8s.context (default kind-raftkv).

@@ -86,6 +86,11 @@ final class DockerCluster implements AutoCloseable {
     }
 
     DockerCluster(List<String> ids, Path jar) {
+        this(ids, jar, Map.of());
+    }
+
+    /** @param env extra environment for every node, such as {@code RAFTKV_GROUP_COMMIT} */
+    DockerCluster(List<String> ids, Path jar, Map<String, String> env) {
         this.ids = List.copyOf(ids);
         if (!Files.isRegularFile(jar)) {
             throw new IllegalStateException(jar + " is missing: run the chaos tests with ./mvnw verify -Pchaos");
@@ -107,6 +112,7 @@ final class DockerCluster implements AutoCloseable {
                     .withEnv("RAFTKV_PORT", Integer.toString(CLIENT_PORT))
                     .withEnv("RAFTKV_RAFT_PORT", Integer.toString(RAFT_PORT))
                     .withEnv("RAFTKV_DATA_DIR", DATA_DIR)
+                    .withEnv(env)
                     .withCreateContainerCmdModifier(cmd -> {
                         cmd.withName("raftkv-chaos-" + id + "-" + hostPort);
                         cmd.withExposedPorts(ExposedPort.tcp(CLIENT_PORT));
@@ -234,6 +240,15 @@ final class DockerCluster implements AutoCloseable {
             }
         }
         return logs;
+    }
+
+    /** How many lines of all nodes' output so far contain {@code text}. */
+    long countInLogs(String text) {
+        long count = 0;
+        for (Node n : nodes.values()) {
+            count += n.container().getLogs().lines().filter(line -> line.contains(text)).count();
+        }
+        return count;
     }
 
     /** The last lines of every node's output, for a failure message. */
