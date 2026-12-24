@@ -42,7 +42,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * simulated time while a nemesis, every 300–1200 ms, crashes or restarts a node (at most a minority
  * down), cuts off the leader or a random minority (replacing the previous partition), or heals the
  * network. Then everything heals, every node restarts, and
- * a final read of every key goes through the leader.
+ * a final read of every key goes through the leader. Every fourth seed (a 3-node cluster) also
+ * takes snapshots every 5–50 entries and sends them in chunks of 16–256 bytes (milestone 6), so
+ * compaction and InstallSnapshot happen under the same faults.
  *
  * <p><b>Clients</b> behave like the real one: a client sends to the node it believes leads, follows
  * the leader hint of a refusal, and gives up after {@value #CLIENT_TIMEOUT_MS} ms. Every attempt is
@@ -97,6 +99,10 @@ class ClusterWorkloadTest {
     void clientHistoryUnderRandomFaultsIsLinearizable(long seed) {
         List<String> ids = seed % 2 == 0 ? List.of("a", "b", "c") : List.of("a", "b", "c", "d", "e");
         cluster = new SimulatedCluster(dir, ids, seed);
+        if (seed % 4 == 0) {
+            // A quarter of the seeds (3-node clusters) with snapshots every 5–50 entries, sent in small chunks.
+            cluster.withSnapshots(5 + seed % 46, 16 + (int) (seed % 241));
+        }
         cluster.network(Network.HOSTILE);
         random = new SplittableRandom(seed * 31 + 7);
         history = new History(cluster::now);
@@ -122,7 +128,7 @@ class ClusterWorkloadTest {
         assertTrue(clients.stream().allMatch(c -> c.done), "clients still busy: " + cluster.describe());
         finalReads(ids);
 
-        RunStats stats = RunStats.of(seed, history.operations());
+        RunStats stats = RunStats.of(seed, history.operations(), cluster);
         STATS.add(stats);
         Result result = LinearizabilityChecker.check(history);
         assertTrue(result.linearizable(), () -> "seed " + seed + ": " + result + "\nnemesis: " + nemesis.log
@@ -137,9 +143,9 @@ class ClusterWorkloadTest {
      * how many succeeded, certainly failed (a follower's refusal), or stayed open.
      */
     record RunStats(long seed, int readsOk, int readsFailed, int readsOpen, int writesOk, int writesFailed,
-            int writesOpen) {
+            int writesOpen, int snapshotsRestoredOnStart, int snapshotsInstalled) {
 
-        static RunStats of(long seed, List<Operation> ops) {
+        static RunStats of(long seed, List<Operation> ops, SimulatedCluster cluster) {
             int[] c = new int[6];
             for (Operation op : ops) {
                 if (op.client().equals("final")) {
@@ -148,7 +154,8 @@ class ClusterWorkloadTest {
                 int base = op.kind() == Kind.READ ? 0 : 3;
                 c[base + op.outcome().ordinal()]++; // OK, FAIL, OPEN
             }
-            return new RunStats(seed, c[0], c[1], c[2], c[3], c[4], c[5]);
+            return new RunStats(seed, c[0], c[1], c[2], c[3], c[4], c[5], cluster.snapshotsRestoredOnStart(),
+                    cluster.snapshotsInstalled());
         }
 
         int successful() {
@@ -158,7 +165,8 @@ class ClusterWorkloadTest {
         @Override
         public String toString() {
             return "seed " + seed + ": reads ok/failed/open " + readsOk + "/" + readsFailed + "/" + readsOpen
-                    + ", writes ok/failed/open " + writesOk + "/" + writesFailed + "/" + writesOpen;
+                    + ", writes ok/failed/open " + writesOk + "/" + writesFailed + "/" + writesOpen
+                    + ", snapshots restored on start / installed " + snapshotsRestoredOnStart + "/" + snapshotsInstalled;
         }
     }
 
@@ -179,11 +187,13 @@ class ClusterWorkloadTest {
         runs.sort(Comparator.comparingInt(RunStats::successful));
         RunStats total = new RunStats(-1, sum(runs, RunStats::readsOk), sum(runs, RunStats::readsFailed),
                 sum(runs, RunStats::readsOpen), sum(runs, RunStats::writesOk), sum(runs, RunStats::writesFailed),
-                sum(runs, RunStats::writesOpen));
+                sum(runs, RunStats::writesOpen), sum(runs, RunStats::snapshotsRestoredOnStart),
+                sum(runs, RunStats::snapshotsInstalled));
+        long withInstall = runs.stream().filter(r -> r.snapshotsInstalled() > 0).count();
         System.out.println("ClusterWorkloadTest: " + runs.size() + " runs; total " + total.toString().substring(9)
                 + "; successful operations per run min/median/max " + runs.getFirst().successful() + "/"
                 + runs.get(runs.size() / 2).successful() + "/" + runs.getLast().successful()
-                + "; worst " + runs.getFirst());
+                + "; worst " + runs.getFirst() + "; runs with an InstallSnapshot: " + withInstall);
     }
 
     private static int sum(List<RunStats> runs, ToIntFunction<RunStats> field) {

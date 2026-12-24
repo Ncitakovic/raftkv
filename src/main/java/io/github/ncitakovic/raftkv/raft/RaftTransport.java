@@ -2,6 +2,8 @@ package io.github.ncitakovic.raftkv.raft;
 
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import java.util.concurrent.CompletableFuture;
@@ -16,4 +18,6 @@ public interface RaftTransport {
     CompletableFuture<RequestVoteResponse> requestVote(String peerId, RequestVoteRequest request);
 
     CompletableFuture<AppendEntriesResponse> appendEntries(String peerId, AppendEntriesRequest request);
+
+    CompletableFuture<InstallSnapshotResponse> installSnapshot(String peerId, InstallSnapshotRequest request);
 }

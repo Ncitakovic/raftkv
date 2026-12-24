@@ -13,13 +13,17 @@ import java.util.Objects;
  *     election timeout, or followers start elections while the leader is healthy
  * @param snapshotThreshold take a snapshot once this many entries have been applied since the last
  *     one; 0 = never
+ * @param snapshotChunkBytes most snapshot bytes sent in one {@code InstallSnapshot} request
  */
 public record RaftConfig(Duration electionTimeoutMin, Duration electionTimeoutMax, Duration heartbeatInterval,
-        long snapshotThreshold) {
+        long snapshotThreshold, int snapshotChunkBytes) {
+
+    /** 1 MiB: well under gRPC's default limit of 4 MiB per message. */
+    public static final int DEFAULT_SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
 
     /** No snapshots. */
     public RaftConfig(Duration electionTimeoutMin, Duration electionTimeoutMax, Duration heartbeatInterval) {
-        this(electionTimeoutMin, electionTimeoutMax, heartbeatInterval, 0);
+        this(electionTimeoutMin, electionTimeoutMax, heartbeatInterval, 0, DEFAULT_SNAPSHOT_CHUNK_BYTES);
     }
 
     public RaftConfig {
@@ -40,11 +44,19 @@ public record RaftConfig(Duration electionTimeoutMin, Duration electionTimeoutMa
         if (snapshotThreshold < 0) {
             throw new IllegalArgumentException("snapshotThreshold must not be negative: " + snapshotThreshold);
         }
+        if (snapshotChunkBytes < 1) {
+            throw new IllegalArgumentException("snapshotChunkBytes must be positive: " + snapshotChunkBytes);
+        }
     }
 
     /** This configuration with snapshots every {@code threshold} applied entries (0 = never). */
     public RaftConfig withSnapshotThreshold(long threshold) {
-        return new RaftConfig(electionTimeoutMin, electionTimeoutMax, heartbeatInterval, threshold);
+        return new RaftConfig(electionTimeoutMin, electionTimeoutMax, heartbeatInterval, threshold, snapshotChunkBytes);
+    }
+
+    /** This configuration with snapshots sent in chunks of at most {@code bytes}. */
+    public RaftConfig withSnapshotChunkBytes(int bytes) {
+        return new RaftConfig(electionTimeoutMin, electionTimeoutMax, heartbeatInterval, snapshotThreshold, bytes);
     }
 
     /** 150–300 ms election timeouts and a 50 ms heartbeat, as suggested in the Raft paper; no snapshots. */

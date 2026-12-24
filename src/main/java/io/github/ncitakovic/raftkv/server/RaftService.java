@@ -2,6 +2,8 @@ package io.github.ncitakovic.raftkv.server;
 
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
+import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RaftGrpc;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
@@ -35,6 +37,11 @@ public final class RaftService extends RaftGrpc.RaftImplBase {
     @Override
     public void appendEntries(AppendEntriesRequest request, StreamObserver<AppendEntriesResponse> responses) {
         reply(node.onAppendEntries(request), responses);
+    }
+
+    @Override
+    public void installSnapshot(InstallSnapshotRequest request, StreamObserver<InstallSnapshotResponse> responses) {
+        reply(node.onInstallSnapshot(request), responses);
     }
 
     private static <R> void reply(CompletableFuture<R> answer, StreamObserver<R> responses) {
