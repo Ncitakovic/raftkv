@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.SplittableRandom;
 import java.util.concurrent.ExecutorService;
@@ -42,6 +43,8 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code RAFTKV_RAFT_PORT}: node-to-node gRPC port (default 50052)
  *   <li>{@code RAFTKV_SNAPSHOT_THRESHOLD}: take a snapshot every this many applied entries and delete
  *       the log entries it covers (default 10 000; 0 = never)
+ *   <li>{@code RAFTKV_GROUP_COMMIT}: {@code true} (default) or {@code false}; with it, a leader writes the
+ *       proposals waiting for it with one fsync
  * </ul>
  *
  * <p>Every write goes through the Raft log and is acknowledged once a majority stores it; every read
@@ -77,6 +80,12 @@ public final class RaftKvServer {
 
     /** @param snapshotThreshold see {@link RaftConfig#snapshotThreshold()}; 0 = never */
     public RaftKvServer(int port, Path dataDir, ClusterConfig cluster, long snapshotThreshold) throws IOException {
+        this(port, dataDir, cluster, snapshotThreshold, true);
+    }
+
+    /** @param groupCommit see {@link RaftConfig#groupCommit()} */
+    public RaftKvServer(int port, Path dataDir, ClusterConfig cluster, long snapshotThreshold, boolean groupCommit)
+            throws IOException {
         warnAboutMilestoneOneLog(dataDir);
         PersistentState state = PersistentState.open(dataDir);
         this.raftLog = RaftLog.open(dataDir.resolve("raft-log"));
@@ -89,7 +98,8 @@ public final class RaftKvServer {
         this.transport = GrpcRaftTransport.connect(cluster.peers(), RAFT_RPC_TIMEOUT);
         KvStateMachine stateMachine = new KvStateMachine();
         this.node = new RaftNode(cluster.nodeId(), cluster.peers().keySet(), state, raftLog, stateMachine,
-                transport, scheduler, new SplittableRandom(), RaftConfig.defaults().withSnapshotThreshold(snapshotThreshold),
+                transport, scheduler, new SplittableRandom(), RaftConfig.defaults().withSnapshotThreshold(snapshotThreshold)
+                        .withGroupCommit(groupCommit),
                 SnapshotStore.inDirectory(dataDir), snapshotWriter);
         this.healthReporter = new HealthReporter(health);
         node.setStatusListener(healthReporter);
@@ -170,7 +180,9 @@ public final class RaftKvServer {
         }
 
         long snapshotThreshold = snapshotThreshold(env("RAFTKV_SNAPSHOT_THRESHOLD", DEFAULT_SNAPSHOT_THRESHOLD));
-        RaftKvServer node = new RaftKvServer(port, dataDir, cluster, snapshotThreshold);
+        boolean groupCommit = flag("RAFTKV_GROUP_COMMIT", env("RAFTKV_GROUP_COMMIT", "true"));
+        log.info("Snapshot threshold {}, group commit {}", snapshotThreshold, groupCommit ? "on" : "off");
+        RaftKvServer node = new RaftKvServer(port, dataDir, cluster, snapshotThreshold, groupCommit);
         node.start();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
@@ -208,6 +220,15 @@ public final class RaftKvServer {
             throw new IllegalArgumentException("RAFTKV_SNAPSHOT_THRESHOLD must not be negative: " + value);
         }
         return threshold;
+    }
+
+    /** Parses a {@code true} / {@code false} setting, refusing anything else. */
+    static boolean flag(String name, String value) {
+        return switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException(name + " must be true or false: " + value);
+        };
     }
 
     private static String env(String name, String fallback) {

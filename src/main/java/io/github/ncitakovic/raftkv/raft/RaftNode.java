@@ -71,8 +71,17 @@ import org.slf4j.LoggerFactory;
  *       the leader's up to the last entry it has verified.
  *   <li><b>Apply.</b> Committed entries go to the {@link StateMachine} in order, exactly once, on
  *       this node's Raft thread. {@link #propose} completes when its entry is applied.
+ *   <li><b>Check-quorum.</b> A leader that has not heard an answer in its term from a majority
+ *       (itself included) within {@code electionTimeoutMax} steps down on its next heartbeat. A leader
+ *       cut off in a minority would otherwise stay leader until it heard a newer term, and its
+ *       clients would wait on it instead of being sent elsewhere. Stepping down is always safe.
+ *   <li><b>Group commit.</b> A proposal is not written at once: it joins a batch, and a flush task
+ *       queued behind the proposals already waiting on the Raft thread appends the whole batch with
+ *       one fsync. Under load, the proposals that arrive while one fsync runs share the next one.
+ *       {@link RaftConfig#groupCommit} off writes each proposal on its own.
  *   <li><b>Step-down.</b> Proposals still waiting fail with {@link OutcomeUnknownException}: their
- *       entries may still be committed by the next leader.
+ *       entries may still be committed by the next leader. Proposals still in a batch were never
+ *       written and fail with {@link NotLeaderException}.
  * </ul>
  *
  * <p><b>Snapshots</b> (§7). Once {@link RaftConfig#snapshotThreshold} entries have been applied
@@ -148,9 +157,17 @@ public final class RaftNode {
     // answered in this term. A read is confirmed by answers to requests sent after it arrived.
     private long requestSeq;
     private final Map<String, Long> answeredSeq = new HashMap<>();
+    // Check-quorum: when each peer last answered this leadership, and when it began.
+    private final Map<String, Long> lastAnswerMs = new HashMap<>();
+    private long leaderSinceMs;
     private final List<PendingRead> pendingReads = new ArrayList<>();
 
     private record PendingRead(long readIndex, long afterSeq, CompletableFuture<Long> result) {}
+
+    // Group commit: proposals accepted in this term but not yet written, and whether a flush is queued.
+    private record Proposal(Command command, CompletableFuture<Applied> result) {}
+    private final List<Proposal> batch = new ArrayList<>();
+    private boolean flushQueued;
 
     // Snapshots: the latest one, kept in memory for InstallSnapshot (null = none yet); per follower,
     // the transfer in progress (leader only); and the chunks of one being received (follower).
@@ -493,20 +510,58 @@ public final class RaftNode {
                 result.completeExceptionally(new NotLeaderException(selfId, Optional.ofNullable(leaderId)));
                 return;
             }
-            long index;
-            try {
-                index = raftLog.append(state.currentTerm(), command);
-            } catch (IOException e) {
-                // The record may or may not have reached the disk before the failure.
-                result.completeExceptionally(new OutcomeUnknownException("node " + selfId + " could not write its log", e));
-                failStop(e);
-                return;
+            batch.add(new Proposal(command, result));
+            if (!config.groupCommit()) {
+                flushBatch();
+            } else if (!flushQueued) {
+                flushQueued = true;
+                scheduler.execute(this::flushBatch); // runs after the proposals already queued
             }
-            pending.put(index, result);
-            advanceCommitIndex(); // a single-node cluster commits at once
-            sendAppendEntriesToAll();
         });
         return result;
+    }
+
+    /**
+     * Appends every proposal in the batch with one fsync, then replicates them. The batch only holds
+     * proposals of the current leadership: stepping down or stopping empties it.
+     */
+    private void flushBatch() {
+        flushQueued = false;
+        if (batch.isEmpty() || stopped || role != Role.LEADER) {
+            return;
+        }
+        List<Proposal> proposals = List.copyOf(batch);
+        batch.clear();
+        long term = state.currentTerm();
+        List<LogEntry> entries = new ArrayList<>(proposals.size());
+        for (Proposal proposal : proposals) {
+            entries.add(new LogEntry(raftLog.lastIndex() + 1 + entries.size(), term, proposal.command()));
+        }
+        try {
+            raftLog.append(entries);
+        } catch (IOException e) {
+            // The records may or may not have reached the disk before the failure.
+            for (Proposal proposal : proposals) {
+                proposal.result().completeExceptionally(
+                        new OutcomeUnknownException("node " + selfId + " could not write its log", e));
+            }
+            failStop(e);
+            return;
+        }
+        for (int i = 0; i < proposals.size(); i++) {
+            pending.put(entries.get(i).index(), proposals.get(i).result());
+        }
+        advanceCommitIndex(); // a single-node cluster commits at once
+        sendAppendEntriesToAll();
+    }
+
+    /** Fails the proposals that were never written. */
+    private void failBatch(Exception reason) {
+        List<Proposal> waiting = List.copyOf(batch);
+        batch.clear();
+        for (Proposal proposal : waiting) {
+            proposal.result().completeExceptionally(reason);
+        }
     }
 
     // ---- incoming RPCs ----
@@ -718,6 +773,8 @@ public final class RaftNode {
             nextIndex.clear();
             matchIndex.clear();
             transfers.clear();
+            lastAnswerMs.clear();
+            failBatch(new NotLeaderException(selfId, Optional.ofNullable(newLeaderId)));
             failPending("node " + selfId + " stepped down before the entry was committed");
             failReads(new NotLeaderException(selfId, Optional.ofNullable(newLeaderId)));
         }
@@ -798,6 +855,8 @@ public final class RaftNode {
         leaderId = selfId;
         votesReceived.clear();
         transfers.clear();
+        lastAnswerMs.clear();
+        leaderSinceMs = scheduler.nowMillis();
         cancelElectionTimer();
         for (String peer : peerIds) {
             nextIndex.put(peer, raftLog.lastIndex() + 1);
@@ -844,8 +903,34 @@ public final class RaftNode {
         if (stopped || role != Role.LEADER) {
             return;
         }
+        if (!heardFromMajority()) {
+            log.info("node {}: no answer from a majority within {} ms; stepping down as leader of term {}",
+                    selfId, config.electionTimeoutMax().toMillis(), state.currentTerm());
+            becomeFollower(null);
+            return;
+        }
         sendAppendEntriesToAll();
         heartbeatTimer = scheduler.schedule(config.heartbeatInterval(), this::onHeartbeatTimer);
+    }
+
+    /**
+     * Check-quorum: true while this leader is younger than {@code electionTimeoutMax}, or a majority
+     * (itself included) answered it within the last {@code electionTimeoutMax}.
+     */
+    private boolean heardFromMajority() {
+        long now = scheduler.nowMillis();
+        long window = config.electionTimeoutMax().toMillis();
+        if (now - leaderSinceMs < window) {
+            return true;
+        }
+        int heard = 1;
+        for (String peer : peerIds) {
+            Long at = lastAnswerMs.get(peer);
+            if (at != null && now - at < window) {
+                heard++;
+            }
+        }
+        return heard >= majority;
     }
 
     private void cancelElectionTimer() {
@@ -918,6 +1003,7 @@ public final class RaftNode {
         }
         // Any answer in our term, accepted or not, shows the peer still saw us as its leader.
         answeredSeq.merge(peer, seq, Math::max);
+        lastAnswerMs.put(peer, scheduler.nowMillis());
         confirmReads();
         long next = nextIndex.get(peer);
         long match = matchIndex.get(peer);
@@ -1008,6 +1094,7 @@ public final class RaftNode {
             return;
         }
         answeredSeq.merge(peer, seq, Math::max);
+        lastAnswerMs.put(peer, scheduler.nowMillis());
         confirmReads();
         if (response.getInstalled()) {
             if (current) {
@@ -1196,6 +1283,7 @@ public final class RaftNode {
         }
         cancelElectionTimer();
         cancelHeartbeatTimer();
+        failBatch(new IllegalStateException(reason));
         failPending(reason);
         failReads(new IllegalStateException(reason));
     }

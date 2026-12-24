@@ -180,9 +180,12 @@ class ClusterReplicationTest {
         CompletableFuture<Applied> write = cluster.propose(old, put("b", "2"));
         cluster.run(2_000);
 
-        assertEquals(Role.LEADER, cluster.status(old).role(), "it does not know it was cut off");
+        // Check-quorum: no majority answers it, so it steps down; the write it already logged may or
+        // may not survive elsewhere (here it cannot), so the client is told the outcome is unknown.
+        assertTrue(cluster.status(old).role() != Role.LEADER, "it noticed it was cut off");
         assertEquals(commitBefore, cluster.node(old).commitIndex());
-        assertFalse(write.isDone());
+        assertTrue(write.isCompletedExceptionally());
+        assertInstanceOf(OutcomeUnknownException.class, write.exceptionNow());
         assertTrue(cluster.stateMachine(old).get("b").isEmpty());
     }
 

@@ -71,6 +71,7 @@ public final class RaftLog implements Closeable {
     /** File offset at which the record of {@code entries.get(i)} starts. */
     private final List<Long> offsets;
     private long endOffset;
+    private long appendSyncs;
 
     private RaftLog(Path file, FileChannel channel, long baseIndex, long baseTerm, List<LogEntry> entries,
             List<Long> offsets, long endOffset) {
@@ -276,6 +277,7 @@ public final class RaftLog implements Closeable {
         buffer.flip();
         writeFully(channel, buffer, endOffset);
         channel.force(false);
+        appendSyncs++;
 
         long offset = endOffset;
         for (int i = 0; i < newEntries.size(); i++) {
@@ -373,6 +375,11 @@ public final class RaftLog implements Closeable {
         offsets.clear();
         offsets.addAll(newOffsets);
         endOffset = offset;
+    }
+
+    /** How many fsyncs {@link #append} has done since the log was opened: one per call that wrote something. */
+    public long appendSyncs() {
+        return appendSyncs;
     }
 
     public Path file() {

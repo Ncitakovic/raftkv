@@ -132,6 +132,13 @@ class RaftKvServerTest {
     }
 
     @Test
+    void flagsAreTrueOrFalseAndNothingElse() {
+        assertTrue(RaftKvServer.flag("X", "true"));
+        assertFalse(RaftKvServer.flag("X", " FALSE "));
+        assertThrows(IllegalArgumentException.class, () -> RaftKvServer.flag("X", "yes"));
+    }
+
+    @Test
     void milestoneOneLogIsReportedAndLeftUntouched() throws Exception {
         Path old = dataDir.resolve(RaftKvServer.MILESTONE_1_LOG);
         byte[] contents = "old records".getBytes(StandardCharsets.UTF_8);

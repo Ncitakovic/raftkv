@@ -213,9 +213,15 @@ class ClusterElectionTest {
         String newLeader = cluster.awaitStableLeader(others(oldLeader), ELECTION_LIMIT_MS);
         long newTerm = cluster.status(newLeader).term();
         assertTrue(newTerm > oldTerm);
-        // Cut off, the old leader does not know it was replaced: it still thinks it leads the old
-        // term. That is allowed (one leader per term), and harmless: it cannot reach a majority.
-        assertEquals(new RaftStatus(Role.LEADER, oldTerm, Optional.of(oldLeader)), cluster.status(oldLeader));
+        // Cut off, the old leader may still think it leads the old term for a while (allowed: one
+        // leader per term, and harmless: it cannot reach a majority). Check-quorum makes it step down
+        // once no majority has answered it for electionTimeoutMax; it stays in its term, because its
+        // PreVotes cannot win.
+        cluster.run(RaftConfig.defaults().electionTimeoutMax().toMillis()
+                + RaftConfig.defaults().heartbeatInterval().toMillis());
+        RaftStatus cutOff = cluster.status(oldLeader);
+        assertTrue(cutOff.role() != Role.LEADER, cluster.describe());
+        assertEquals(oldTerm, cutOff.term());
 
         cluster.healAll();
         // The first heartbeat from the new leader (or reply to its own) carries the newer term.
