@@ -63,6 +63,14 @@ The log is the source of truth; the map is derived from it. `KvStateMachine.appl
 
 ## 3. Milestone 2: leader election (done)
 
+This section describes the code as it was at the end of milestone 2. The election rules are still these; later milestones changed the parts around them:
+
+- `AppendEntries` replicates the log, and the last log index and term in a vote request are the real ones (milestone 3, section 4). In a log that a snapshot has emptied, they are those of the snapshot's last entry (section 7).
+- A server without `RAFTKV_PEERS` is a one-member Raft cluster, and `DurableKvStore` is gone (section 4).
+- `RAFTKV_PEERS` may list the node itself; `ClusterConfig` leaves that entry out instead of rejecting it (section 6).
+- Check-quorum: a leader that no majority has answered for 300 ms steps down (section 7). So in scenario d of §3.5 the isolated leader no longer keeps its role until the partition heals.
+- `ClusterElectionTest` has 8 scenarios, each with 50 seeds on a calm and on a hostile network: 800 runs (section 5).
+
 New state on every node, **persisted before answering any RPC**: `currentTerm` and `votedFor`. If these were lost on restart, a node could vote twice in the same term and two leaders could be elected.
 
 - Each node starts as a **follower** with a randomized election timeout (for example 150–300 ms).
@@ -81,7 +89,7 @@ Planned node-to-node API (`raft.proto`): `RequestVote(term, candidateId, lastLog
 
 **Why on disk, and before replying.** Take three nodes A, B and C. In term 5, A votes for B, and B now has 2 of 3 votes, so it becomes leader. If A's vote lived only in memory and A restarted, A would forget it, and could then vote for C in the same term 5. C would also have 2 of 3 votes, giving two leaders in one term (split brain). Writing the vote to disk before answering makes "at most one vote per term" survive restarts. A test (`restartedNodeCannotVoteTwiceInTheSameTerm`) reproduces exactly this scenario.
 
-**Atomic overwrite.** The log is append-only, but this file is replaced on each change, and replacing it in place would leave a half-written file after a crash. Each update writes `raft-state.tmp`, fsyncs it, atomically renames it over `raft-state`, and fsyncs the directory. The disk therefore always holds the complete old state or the complete new state. A leftover `.tmp` file at startup means the crash happened before the rename, so it is discarded and the old file is kept.
+**Atomic overwrite.** The log is append-only, but this file is replaced on each change, and replacing it in place would leave a half-written file after a crash. Each update writes `raft-state.tmp`, fsyncs it, atomically renames it over `raft-state`, and fsyncs the directory. If any of these steps fails, the change fails and the node stops without replying (§3.4); only on Windows, which cannot open a directory to fsync it, is that last step skipped. The disk therefore always holds the complete old state or the complete new state. A leftover `.tmp` file at startup means the crash happened before the rename, so it is discarded and the old file is kept. A crash can also fall between the rename and the directory fsync, so a state file found at startup has its directory fsync'd before the node uses it.
 
 **Corruption fails loudly.** The log may drop a torn tail record because it was never acknowledged. Here the reverse holds: silently resetting to "term 0, no vote" could let the node vote twice. A state file that fails its CRC32 check stops the node with an error instead.
 
@@ -128,7 +136,7 @@ A granted vote is fsync'd by `PersistentState` before `handle` returns. Every re
 - **Stepping down:** any request or response with a higher term moves the node to that term (`advanceTerm`) and makes it a follower, cancelling the heartbeat timer. For an incoming `RequestVote`, `VoteHandler` may raise the term, so `RaftNode` compares `currentTerm` before and after; a vote can be refused and the node still steps down. A valid `AppendEntries` makes a candidate or leader a follower of its sender.
 - **Timer on stepping down:** a candidate keeps its running election timer; a leader has none, so it gets a new one, or it would never start another election.
 
-**Fail-stop on disk errors.** If the term or vote cannot be written, the node logs the error and stops: no reply is sent and no `RequestVote` goes out. Continuing without a durable vote could let it vote twice in one term.
+**Fail-stop on disk errors.** If the term or vote cannot be written, the node logs the error and stops: no reply is sent and no `RequestVote` goes out. Continuing without a durable vote could let it vote twice in one term. On a normal stop, `ExecutorScheduler.close` lets the running task finish instead of interrupting it, because an interrupted fsync would look like a disk error.
 
 Role changes are logged as `node {id} became {ROLE} in term {term}`. A single-node cluster becomes leader on its own vote.
 
@@ -167,6 +175,7 @@ PreVote (§3.6) later changed scenarios c and e and added one more; the table th
 - **Receiver:** changes nothing (term, `votedFor`, election timer) and says yes only if (a) it has not heard a valid `AppendEntries` from a leader within the minimum election timeout (150 ms), and (b) the sender's log is at least as up to date as its own (the same check as a real vote). A leader always says no.
 - **Sender:** with a majority of yeses (its own included) it becomes a candidate and runs a real election, which works exactly as before. Without a majority, the next timeout starts another PreVote round **in the same term**. A PreVote round is matched to its replies by a round counter, because the term does not change.
 - **Replies do not move terms.** A PreVote reply carrying a higher term does not make the sender a follower; only real RPCs apply "higher term → follower". The sender learns the newer term from the leader's next heartbeat or from a real `RequestVote`. (etcd adopts the term from a refused PreVote reply; either choice is safe, because terms only affect safety through real votes.)
+- **An older term is no reason to refuse.** The receiver does not compare the PreVote's term with its own. A node can be behind in terms but have the only log that can win; because replies do not move terms, refusing it would leave the cluster without a leader. Its PreVote passes, its real `RequestVote` is refused with the newer term, and it wins in a later round.
 - **Real votes are unchanged.** `VoteHandler.handle` keeps the same rules and refuses a PreVote; `handlePreVote` writes nothing to disk.
 
 **Why it works.** A node can now raise its term only if a majority would vote for it, which needs a majority that has lost contact with the leader. A restarted or reconnected node whose peers still hear the leader stays a pre-candidate in its old term until the leader's heartbeat reaches it, and then it follows. Rule (a) needs a clock, so `Scheduler` got `nowMillis()` (monotonic; `FakeScheduler` time in tests). `Role` got `PRE_CANDIDATE`, and the log shows `node {id} became PRE_CANDIDATE in term {term}`.
