@@ -58,7 +58,9 @@ import java.util.stream.Collectors;
  *
  * <p><b>Crash and restart.</b> {@link #crash} stops a node and drops it from the network. {@link #start}
  * after a crash creates a new {@link RaftNode} and {@link PersistentState} over the <i>same</i> data
- * directory, so the node remembers exactly what it had fsync'd: its term and vote.
+ * directory, so the node remembers everything it had <i>written</i>. This is a process crash, not a
+ * power loss: bytes that were written but never fsync'd survive it too, so the simulation cannot catch
+ * a missing fsync (DESIGN 5.5).
  *
  * <p><b>Clients.</b> {@link #propose} sends a command to one node, as a client would. Every write that
  * completes successfully is recorded as <i>acknowledged</i>.
@@ -81,6 +83,9 @@ import java.util.stream.Collectors;
  *       committed entry at its index, so by the rules above it can never disappear.
  *   <li><b>Reads are linearizable</b>: a read that succeeds has a read index at or above every write
  *       acknowledged before it was sent, and the state machine it reads has applied that index.
+ *   <li><b>No node stops itself</b>: a {@link RaftNode} stops when it finds its state inconsistent or
+ *       cannot write. The disk never fails here, so that is a bug; to the others the node would only
+ *       look unreachable, and a run could pass without it.
  * </ul>
  */
 final class SimulatedCluster implements AutoCloseable {
@@ -124,6 +129,7 @@ final class SimulatedCluster implements AutoCloseable {
     private final TreeMap<Long, Command> acknowledged = new TreeMap<>();
     private final List<Map.Entry<Long, Command>> newlyAcknowledged = new ArrayList<>();
     private final List<String> readViolations = new ArrayList<>();
+    private final List<String> stoppedThemselves = new ArrayList<>();
 
     /**
      * How hostile the network is.
@@ -243,6 +249,17 @@ final class SimulatedCluster implements AutoCloseable {
         });
         RaftNode node = new RaftNode(id, peers, state, raftLog, recording, new NodeTransport(id), scheduler,
                 random, config, SnapshotStore.inDirectory(baseDir.resolve(id)), snapshotWriter);
+        node.setStatusListener(new StatusListener() {
+            @Override
+            public void statusChanged(RaftStatus status) {}
+
+            @Override
+            public void stopped() {
+                if (running.containsKey(id)) { // crash() removes the node before it stops it
+                    stoppedThemselves.add(id);
+                }
+            }
+        });
         checkedCommitIndex.put(id, 0L); // the commit index starts at 0 again after a restart
         running.put(id, new Member(node, state, raftLog, stateMachine));
         startingNode = id;
@@ -328,6 +345,18 @@ final class SimulatedCluster implements AutoCloseable {
         List<Runnable> release = List.copyOf(heldResponses);
         heldResponses.clear();
         release.forEach(Runnable::run);
+    }
+
+    /**
+     * Sends the oldest held response on now and another every {@code everyMs}, until none is left:
+     * very slow answers that keep arriving. New responses on the link are still held.
+     */
+    void trickleHeldResponses(long everyMs) {
+        if (heldResponses.isEmpty()) {
+            return;
+        }
+        heldResponses.removeFirst().run();
+        schedule(everyMs, () -> trickleHeldResponses(everyMs));
     }
 
     /** Number of responses held back so far. */
@@ -543,6 +572,9 @@ final class SimulatedCluster implements AutoCloseable {
     // ---- invariants ----
 
     private void checkInvariants() {
+        if (!stoppedThemselves.isEmpty()) {
+            throw new AssertionError("Stopped after an error (see the log): " + stoppedThemselves + ": " + describe());
+        }
         checkElectionSafetyAndTerms();
         checkLogMatching(); // first: the checks below rely on logs that match
         checkCommittedEntries();
