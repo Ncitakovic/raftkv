@@ -85,6 +85,8 @@ jobs:
           echo "$(cut -d' ' -f1 kind.sha256)  kind" | sha256sum -c -
           chmod +x kind && sudo mv kind /usr/local/bin/kind
       - name: Create the kind cluster and deploy RaftKV
+        env:
+          SNAPSHOT_THRESHOLD: "50"
         run: deploy/kind/up.sh
       - name: Kubernetes tests
         env:

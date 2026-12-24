@@ -224,20 +224,12 @@ final class DockerCluster implements AutoCloseable {
      * Every node's Raft log, read from a copy of its {@code raft-log} file. Call it only while
      * nothing is being written (no client traffic), so no copy catches an append half-way.
      */
-    Map<String, List<LogEntry>> logs(Path workDir) {
-        Map<String, List<LogEntry>> logs = new LinkedHashMap<>();
+    Map<String, NodeLog> logs(Path workDir) {
+        Map<String, NodeLog> logs = new LinkedHashMap<>();
         for (Node n : nodes.values()) {
             Path copy = workDir.resolve("raft-log-" + n.id() + "-" + System.nanoTime());
             n.container().copyFileFromContainer(DATA_DIR + "/raft-log", copy.toString());
-            try (RaftLog log = RaftLog.open(copy)) {
-                List<LogEntry> entries = new ArrayList<>();
-                for (long i = 1; i <= log.lastIndex(); i++) {
-                    entries.add(log.entry(i));
-                }
-                logs.put(n.id(), entries);
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            logs.put(n.id(), NodeLog.read(copy));
         }
         return logs;
     }

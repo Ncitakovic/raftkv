@@ -64,6 +64,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 class DockerChaosIT {
 
     static final int CLIENTS = 4;
+    /** Small, so every round takes snapshots and a lagging or restarted node may need InstallSnapshot. */
+    static final int SNAPSHOT_THRESHOLD = 50;
+    /** The highest log base seen at the end of the previous round. */
+    private static long highestBase;
     static final int KEYS = 24;
     /**
      * Attempts per key and round by the {@value #CLIENTS} clients; with the pinned readers' successful
@@ -94,7 +98,8 @@ class DockerChaosIT {
 
     @BeforeAll
     static void startCluster() {
-        cluster = new DockerCluster(List.of("a", "b", "c"), Path.of("target", "raftkv.jar"));
+        cluster = new DockerCluster(List.of("a", "b", "c"), Path.of("target", "raftkv.jar"),
+                Map.of("RAFTKV_SNAPSHOT_THRESHOLD", Integer.toString(SNAPSHOT_THRESHOLD)));
         cluster.start();
         awaitLeader(Duration.ofSeconds(30));
     }
@@ -194,7 +199,8 @@ class DockerChaosIT {
         ChaosChecks.assertAcknowledgedWritesReadable(ops, finalValues);
         long acked = ops.stream().filter(op -> op.kind() == Kind.WRITE && op.outcome() == Operation.Outcome.OK).count();
         assertTrue(acked >= 20, () -> round + ": vacuous history, only " + acked + " acknowledged writes");
-        assertLogsAgree();
+        Map<String, NodeLog> logs = assertLogsAgree();
+        assertSnapshotTaken(round, logs);
 
         REPORT.add(round + " (hit " + hit + "): " + measure(ops, faultStart, faultEnd));
     }
@@ -215,24 +221,33 @@ class DockerChaosIT {
         }
     }
 
-    /** Once the cluster is quiet, the leader brings every log to the same entries. */
-    private void assertLogsAgree() {
+    /**
+     * Once the cluster is quiet, the leader brings every log to the same entries (each node compacted
+     * up to its own snapshot). Returns the logs.
+     */
+    private Map<String, NodeLog> assertLogsAgree() {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        Map<String, List<LogEntry>> logs;
         while (true) {
-            logs = cluster.logs(workDir);
-            if (logs.values().stream().distinct().count() == 1) {
-                return;
+            Map<String, NodeLog> logs = cluster.logs(workDir);
+            Optional<String> difference = ChaosChecks.logsDisagree(logs);
+            if (difference.isEmpty()) {
+                return logs;
             }
             if (System.nanoTime() > deadline) {
-                break;
+                fail("logs still differ after 20 s of quiet: " + difference.get());
             }
             pause(500);
         }
-        Map<String, String> summary = new HashMap<>();
-        logs.forEach((id, entries) -> summary.put(id, entries.size() + " entries, last "
-                + (entries.isEmpty() ? "-" : entries.getLast())));
-        fail("logs still differ after 20 s of quiet: " + summary);
+    }
+
+    /** Every round must take snapshots: some node's log base moved past where it was before the round. */
+    private static void assertSnapshotTaken(String round, Map<String, NodeLog> logs) {
+        long highest = logs.values().stream().mapToLong(NodeLog::baseIndex).max().orElse(0);
+        assertTrue(highest > highestBase, round + ": no snapshot this round (highest log base " + highest
+                + ", before the round " + highestBase + ")");
+        highestBase = highest;
+        REPORT.add(round + ": log bases " + logs.values().stream().map(l -> Long.toString(l.baseIndex())).toList()
+                + ", InstallSnapshots so far " + cluster.countInLogs(" installed Snapshot"));
     }
 
     /**

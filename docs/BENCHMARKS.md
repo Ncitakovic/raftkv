@@ -58,15 +58,16 @@ Failover, 20 rounds:
 ## Repeatability
 
 The whole benchmark was run three times in a row, plus a fourth run that the machine stopped
-part-way because it ran low on memory. `Put` throughput, in operations per second, group commit off / on:
+part-way because it ran low on memory. A fifth run, as a check, came hours later, after the Docker
+chaos and Kubernetes suites. `Put` throughput, in operations per second, group commit off / on:
 
-| Nodes | Run 1 | Run 2 | Run 3 | Run 4 (partial) |
-|---:|---:|---:|---:|---:|
-| 1 | 125 / 1272 | 152 / 1227 | 158 / 1243 | 163 / 1274 |
-| 3 | 41 / 203 | 67 / 252 | 65 / 251 | 65 / 328 |
-| 5 | 55 / 224 | 32 / 169 | 59 / 233 | 59 / – |
+| Nodes | Run 1 | Run 2 | Run 3 | Run 4 (partial) | Run 5 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 125 / 1272 | 152 / 1227 | 158 / 1243 | 163 / 1274 | 160 / 1286 |
+| 3 | 41 / 203 | 67 / 252 | 65 / 251 | 65 / 328 | 69 / 277 |
+| 5 | 55 / 224 | 32 / 169 | 59 / 233 | 59 / – | 62 / 291 |
 
-Failover median: 518, 551 and 511 ms in runs 1–3.
+Failover median: 518, 551, 511 and 504 ms in runs 1, 2, 3 and 5.
 
 The ratios hold in every run. The absolute numbers move by up to about 30% between runs, and
 run 1 and run 2 vary more than runs 3 and 4. `Get` throughput varies the most: 2 281 to 5 228/s
@@ -77,15 +78,16 @@ doing other things, which explains part of the spread.
 off and 63 with it on. Run 2 had 32 on 5 nodes with it off. A failed operation is one whose
 `LeaderClient` exhausted three rounds over all nodes with 2 s deadlines. Those runs did not yet
 record why an operation failed or whether a new leader was elected. The tool was then extended to
-record both (`Failed` by kind, `New leaders`). Runs 3 and 4 had no failed operation and no new
+record both (`Failed` by kind, `New leaders`). Runs 3, 4 and 5 had no failed operation and no new
 leader in any configuration, so the cause was not observed. The most likely cause is a leader
 change under load. These failures are reported here rather than dropped. Each one is a write that was never
 acknowledged, which a client must expect. The chaos suites check that such writes never break
 linearizability.
 
-**Slow first failover.** The first round in run 2 took 3 088 ms, as did the first round of a short
-trial run (2 563 ms). Every other round took 434–709 ms. The first round is the first time the
-client and the survivors' connections handle a dead peer. The table above (run 3) has no such outlier.
+**Slow first failover.** The first round took 3 088 ms in run 2, 3 229 ms in run 5 and 2 563 ms in a
+short trial run. In runs 1 and 3 it took 629 and 621 ms. Every other round took 415–709 ms. Only the
+first round of a run is affected: it is the first time the client and the surviving nodes deal with
+a dead peer. The cause was not investigated further. The table above (run 3) has no such outlier.
 
 ## What the numbers say
 

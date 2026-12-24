@@ -71,6 +71,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 class KubernetesIT {
 
     static final int CLIENTS = 4;
+    /** The highest log base seen at the end of the previous round. */
+    private static long highestBase;
     /** More keys than the Docker rounds: these rounds are longer, and a key must stay below the checker's 100. */
     static final int KEYS = 64;
     static final int ATTEMPTS_PER_KEY = 80;
@@ -106,6 +108,9 @@ class KubernetesIT {
         cluster.start();
         cluster.awaitAllReady(READY_WITHIN);
         awaitLeader(Duration.ofSeconds(60));
+        // The cluster and its disks outlive a test run: the first round must snapshot past where the
+        // previous run left the logs, not past 0.
+        highestBase = cluster.logs(workDir).values().stream().mapToLong(NodeLog::baseIndex).max().orElse(0);
     }
 
     @AfterAll
@@ -236,7 +241,7 @@ class KubernetesIT {
         long h = healed;
         assertTrue(acks.stream().anyMatch(t -> t > h),
                 () -> round + ": no write acknowledged after the cluster was whole again; the clients ran out of work");
-        assertLogsAgree(round);
+        assertSnapshotTaken(round, assertLogsAgree(round));
 
         if (round == Round.DELETE_ALL_PODS) {
             assertEarlierRoundsSurvived(reader);
@@ -258,24 +263,35 @@ class KubernetesIT {
         }
     }
 
-    /** Once the cluster is quiet, the leader brings every log to the same entries. */
-    private static void assertLogsAgree(Round round) {
+    /**
+     * Once the cluster is quiet, the leader brings every log to the same entries (each pod compacted
+     * up to its own snapshot). Returns the logs.
+     */
+    private static Map<String, NodeLog> assertLogsAgree(Round round) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        Map<String, List<LogEntry>> logs;
         while (true) {
-            logs = cluster.logs(workDir);
-            if (logs.values().stream().distinct().count() == 1) {
-                return;
+            Map<String, NodeLog> logs = cluster.logs(workDir);
+            Optional<String> difference = ChaosChecks.logsDisagree(logs);
+            if (difference.isEmpty()) {
+                return logs;
             }
             if (System.nanoTime() > deadline) {
-                break;
+                fail(round + ": logs still differ after 20 s of quiet: " + difference.get());
             }
             ChaosChecks.pause(500);
         }
-        Map<String, String> summary = new LinkedHashMap<>();
-        logs.forEach((id, entries) -> summary.put(id, entries.size() + " entries, last "
-                + (entries.isEmpty() ? "-" : entries.getLast())));
-        fail(round + ": logs still differ after 20 s of quiet: " + summary);
+    }
+
+    /**
+     * Every round must take snapshots: some pod's log base moved past where it was before the round.
+     * Needs a small {@code RAFTKV_SNAPSHOT_THRESHOLD} ({@code SNAPSHOT_THRESHOLD=50 deploy/kind/up.sh}).
+     */
+    private static void assertSnapshotTaken(Round round, Map<String, NodeLog> logs) {
+        long highest = logs.values().stream().mapToLong(NodeLog::baseIndex).max().orElse(0);
+        assertTrue(highest > highestBase, round + ": no snapshot this round (highest log base " + highest
+                + ", before the round " + highestBase + "); was the cluster deployed with SNAPSHOT_THRESHOLD=50?");
+        highestBase = highest;
+        REPORT.add(round + ": log bases " + logs.values().stream().map(l -> Long.toString(l.baseIndex())).toList());
     }
 
     /**

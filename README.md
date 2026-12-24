@@ -6,7 +6,7 @@ A replicated key-value store in Java, built step by step on the [Raft consensus 
 
 The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes when a minority of nodes crash or get cut off from the network, **without ever losing a write it has acknowledged**. The project is a learning vehicle for distributed-systems fundamentals: consensus, replication, durability, failure detection, and testing under failure.
 
-> **Status: work in progress — milestones 1–5 of 6 complete.** A 3-node cluster elects a leader with Raft, replicates every write to a majority before acknowledging it, and serves linearizable reads, checked by a linearizability checker under simulated, Docker and Kubernetes faults. Snapshots and benchmarks come next. See the [roadmap](#roadmap).
+> **Status: complete — all 6 milestones done.** A 3-node cluster elects a leader with Raft, replicates every write to a majority before acknowledging it, serves linearizable reads, compacts its log with snapshots (sent to lagging followers with `InstallSnapshot`) and batches writes with group commit. All of this is checked by a linearizability checker under simulated, Docker and Kubernetes faults, and measured in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). See the [roadmap](#roadmap).
 
 ## What works today
 
@@ -17,6 +17,8 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 - **Linearizable reads (ReadIndex)**: `Get` is answered by the leader only after a majority confirms it still leads, and only once it has committed an entry of its own term, so a deposed leader never serves stale data.
 - **Docker chaos tests**: a real 3-node cluster in containers (Testcontainers); the leader or a random node is killed, paused or cut off from its peers while concurrent clients write and read over gRPC. Every round's history must be linearizable, every acknowledged write readable, and the nodes' logs identical. They run in their own CI job; 10 runs in a row passed both locally and on CI.
 - **Kubernetes**: a StatefulSet with a volume per pod, gRPC liveness and readiness probes (ready = part of a quorum), a PodDisruptionBudget and the "restricted" Pod Security Standard. On kind, a test suite deletes the leader pod, a random pod and all pods at once, rolls a restart through the cluster and drains the leader's node, while concurrent clients write and read; every round's history must be linearizable and no acknowledged write may be lost. It runs in its own CI job.
+- **Snapshots and log compaction (Raft §7)**: every 10 000 applied entries a node saves its state to a checksummed `snapshot` file (written atomically) and only then cuts the log entries it covers. A restart loads the snapshot and replays only the rest. A follower that needs entries the leader has already cut gets the leader's snapshot in chunks (`InstallSnapshot`). It keeps the log after the snapshot only if the terms match. Checked in the simulation (a restored state must equal the committed entries replayed) and by the Docker and Kubernetes suites, which take snapshots in every round.
+- **Group commit**: the leader appends the proposals waiting on its Raft thread with one `fsync` and one `AppendEntries` per follower. Clients see the same results as without it.
 - **Benchmarks** ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)): a load tool (`./mvnw verify -Pbench`) against 1-, 3- and 5-node clusters in Docker. Group commit gives about 8× more writes per second on one node and about 4× on three and five nodes. Failover takes a median of about 0.5 s, from killing the leader to the first acknowledged write. These are relative numbers from Docker Desktop on Windows.
 - **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services. Health has two checks: `""` (liveness: the process runs; `NOT_SERVING` after a fail-stop) and `raftkv-quorum` (readiness: the node leads or knows the leader of its term).
 - **Durable Raft log**: entries are checksummed and `fsync`'d before a node acknowledges them. On startup a torn or corrupted tail (from a crash mid-write) is detected by CRC32 and cut; anything a crash cannot produce refuses to open instead of losing data.
@@ -193,7 +195,9 @@ The full design, the Raft plan and the trade-offs are in **[docs/DESIGN.md](docs
 | 3 | Log replication: `AppendEntries`, consistency check, commit index, follower redirects to leader, ReadIndex reads | ✅ Done |
 | 4 | Fault-injection test suite: hostile simulated network (long delays, reordering, duplicates), linearizability checker, Docker chaos tests (kill, pause, partition) | ✅ Done |
 | 5 | Kubernetes: StatefulSet with stable identities, persistent volumes, gRPC probes (readiness = member of a quorum), PodDisruptionBudget; tested on kind with pod deletion, rolling restart and node drain | ✅ Done |
-| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | 🔨 In progress (step 5 of 6 done) |
+| 6 | Snapshots and log compaction, InstallSnapshot, group commit; benchmarks (throughput and latency for 1/3/5 nodes, failover time) | ✅ Done |
+
+Walk-throughs of each milestone in Serbian (what was built, how it works, what the tests prove and what they do not, interview questions): milestones [1](docs/milestone-1-explained.sr.md), [2](docs/milestone-2-explained.sr.md), [3](docs/milestone-3-explained.sr.md), [4](docs/milestone-4-explained.sr.md), [5](docs/milestone-5-explained.sr.md), [6](docs/milestone-6-explained.sr.md).
 
 ## License
 
