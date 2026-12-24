@@ -266,21 +266,13 @@ final class KubeCluster implements AutoCloseable {
      * Every pod's Raft log, read from a copy of its {@code raft-log} file ({@code kubectl exec cat},
      * byte for byte). Call it only while nothing is being written.
      */
-    Map<String, List<LogEntry>> logs(Path workDir) {
-        Map<String, List<LogEntry>> logs = new LinkedHashMap<>();
+    Map<String, NodeLog> logs(Path workDir) {
+        Map<String, NodeLog> logs = new LinkedHashMap<>();
         for (String id : ids) {
             Path copy = workDir.resolve("raft-log-" + id + "-" + System.nanoTime());
             run(Duration.ofSeconds(30), copy, kubectl, "--context", context, "-n", NAMESPACE, "exec", id, "--",
                     "cat", DATA_DIR + "/raft-log");
-            try (RaftLog log = RaftLog.open(copy)) {
-                List<LogEntry> entries = new ArrayList<>();
-                for (long i = 1; i <= log.lastIndex(); i++) {
-                    entries.add(log.entry(i));
-                }
-                logs.put(id, entries);
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            logs.put(id, NodeLog.read(copy));
         }
         return logs;
     }

@@ -4,9 +4,12 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import io.github.ncitakovic.raftkv.history.Operation;
 import io.github.ncitakovic.raftkv.history.Operation.Kind;
+import io.github.ncitakovic.raftkv.log.LogEntry;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -114,5 +117,36 @@ final class ChaosChecks {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted", e);
         }
+    }
+
+    /**
+     * Whether the nodes' logs agree, each compacted up to its own snapshot: the same last index, the
+     * same entries after the highest base, and at that base every node that still holds the entry has
+     * the base's term. Empty if they agree, otherwise what differs.
+     */
+    static Optional<String> logsDisagree(Map<String, NodeLog> logs) {
+        long last = logs.values().iterator().next().lastIndex();
+        for (Map.Entry<String, NodeLog> e : logs.entrySet()) {
+            if (e.getValue().lastIndex() != last) {
+                return Optional.of("last indexes differ: " + logs);
+            }
+        }
+        Map.Entry<String, NodeLog> highest = logs.entrySet().stream()
+                .max(Map.Entry.comparingByValue(Comparator.comparingLong(NodeLog::baseIndex)))
+                .orElseThrow();
+        long base = highest.getValue().baseIndex();
+        List<LogEntry> suffix = highest.getValue().entries();
+        for (Map.Entry<String, NodeLog> e : logs.entrySet()) {
+            NodeLog log = e.getValue();
+            if (base > 0 && log.termAt(base) != highest.getValue().baseTerm()) {
+                return Optional.of(e.getKey() + " has term " + log.termAt(base) + " at " + base + ", but "
+                        + highest.getKey() + "'s snapshot ends there in term " + highest.getValue().baseTerm() + ": " + logs);
+            }
+            List<LogEntry> own = log.entries().subList((int) (base - log.baseIndex()), log.entries().size());
+            if (!own.equals(suffix)) {
+                return Optional.of("entries after " + base + " differ: " + logs);
+            }
+        }
+        return Optional.empty();
     }
 }

@@ -4,6 +4,7 @@
 #
 #   deploy/kind/up.sh            # from the repository root
 #   KIND=/path/to/kind deploy/kind/up.sh
+#   SNAPSHOT_THRESHOLD=50 deploy/kind/up.sh   # snapshots every 50 entries, as KubernetesIT needs
 #
 # Remove everything with: kind delete cluster --name raftkv
 set -euo pipefail
@@ -25,6 +26,10 @@ docker build -t "$IMAGE" "$ROOT"
 "$KIND" load docker-image "$IMAGE" --name "$CLUSTER"
 
 kubectl --context "$CONTEXT" apply -k "$ROOT/deploy/k8s"
+# The manifests keep the default (10 000); the test suite wants a snapshot in every round.
+if [ -n "${SNAPSHOT_THRESHOLD:-}" ]; then
+  kubectl --context "$CONTEXT" -n raftkv set env statefulset/raftkv RAFTKV_SNAPSHOT_THRESHOLD="$SNAPSHOT_THRESHOLD"
+fi
 # A new image under the same tag is not picked up by itself: restart the pods if they already run.
 if [ "${RESTART:-0}" = "1" ]; then
   kubectl --context "$CONTEXT" -n raftkv rollout restart statefulset/raftkv
