@@ -52,6 +52,8 @@ Primer: leader je `a` u termu 2, log mu ima zapise 1–4, i `b` i `c` su ažurni
 
 Ako `c` kasni, odgovor `c`-a ne treba: dovoljni su `a` i `b`.
 
+Jedan zahtev nosi najviše 64 zapisa i najviše 1 MiB zapisa (jedan veći zapis ide sam). Vrednost sme da bude 1 MiB, a gRPC odbija poruke veće od 4 MiB. Bez ograničenja u bajtovima follower koji zaostane za nekoliko velikih upisa odbijao bi svaki zahtev i nikad ne bi sustigao leader-a. To je naknadno nađeno i ispravljeno (test `largeEntriesAreSplitSoThatEveryRequestFitsInAGrpcMessage`).
+
 ### (b) Leader padne, follower sa zaostalim (pogrešnim) krajem loga
 
 Primer: `a` je leader u termu 2. Upisao je zapis 6 (term 2) samo kod sebe, a onda je odsečen. `b` i `c` biraju `b` za leader-a terma 3. `b` upiše NOOP na 6 (term 3) i zapise 7 i 8.
@@ -199,6 +201,8 @@ Dodatno:
 ---
 
 ## 8. „Šta da proverim sam“
+
+Brojevi testova i linija ispod važe za kraj milestone-a 3. Kasniji milestone-i su dodali testove i pomerili linije, pa su brojevi danas veći; za mutacije traži navedeni tekst koda, ne broj linije.
 
 Sve komande se pokreću iz korena projekta (u Git Bash-u; na Windows-u umesto `./mvnw` može `mvnw.cmd`).
 

@@ -203,6 +203,34 @@ class RaftNodeReplicationTest {
         assertEquals(entries + 1, node.commitIndex());
     }
 
+    /**
+     * gRPC refuses a message above 4 MiB (its default). A follower that needs several large values must
+     * still get requests it can receive, or it would never catch up.
+     */
+    @Test
+    void largeEntriesAreSplitSoThatEveryRequestFitsInAGrpcMessage() throws Exception {
+        int grpcLimit = 4 * 1024 * 1024;
+        byte[] largest = new byte[1024 * 1024]; // the largest value and key a client may write
+        int entries = 6;
+        for (int i = 0; i < entries; i++) {
+            raftLog.append(1, Command.put("k".repeat(1023) + i, largest));
+        }
+        state.advanceTerm(1);
+        startLeader(); // NOOP at index 7
+        replyAppend("n2", false, 0, 1); // n2's log is empty
+
+        long received = 0;
+        while (received < entries + 1) {
+            AppendEntriesRequest request = lastAppendTo("n2");
+            assertTrue(request.getSerializedSize() <= grpcLimit, "request of " + request.getSerializedSize() + " bytes");
+            assertEquals(received, request.getPrevLogIndex());
+            assertTrue(request.getEntriesCount() > 0, "an entry of the largest size is still sent");
+            received += request.getEntriesCount();
+            replyAppend("n2", true, received, 0);
+        }
+        assertEquals(entries + 1, node.commitIndex());
+    }
+
     // ---- proposals ----
 
     @Test
