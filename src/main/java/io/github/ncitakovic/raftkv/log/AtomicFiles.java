@@ -2,6 +2,7 @@ package io.github.ncitakovic.raftkv.log;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,13 +20,16 @@ public final class AtomicFiles {
 
     private static final Logger log = LoggerFactory.getLogger(AtomicFiles.class);
 
+    private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
+
     private AtomicFiles() {}
 
     /**
      * Atomically renames {@code tmp} (already fsync'd) over {@code target}, then fsyncs the directory
      * so the rename itself survives a crash.
      *
-     * @throws IOException if the rename fails or the file system cannot rename atomically
+     * @throws IOException if the rename or the directory fsync fails, or the file system cannot rename
+     *     atomically; the caller must not treat the new content as durable
      */
     public static void moveIntoPlace(Path tmp, Path target) throws IOException {
         try {
@@ -38,12 +42,16 @@ public final class AtomicFiles {
 
     /**
      * Makes a rename durable. On Linux a rename lives in the directory entry, which has its own
-     * fsync. Windows does not allow opening a directory this way; there NTFS journals the rename.
+     * fsync. Windows refuses to open a directory this way (access denied); there NTFS journals the
+     * rename. Any other failure means the rename may not be durable, so it is reported.
      */
-    static void fsyncDirectory(Path dir) {
+    static void fsyncDirectory(Path dir) throws IOException {
         try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
             ch.force(true);
-        } catch (IOException e) {
+        } catch (AccessDeniedException e) {
+            if (!WINDOWS) {
+                throw e;
+            }
             log.debug("Directory fsync not supported on this platform: {}", e.toString());
         }
     }
