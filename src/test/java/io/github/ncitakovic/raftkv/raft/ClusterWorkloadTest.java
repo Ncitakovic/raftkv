@@ -40,9 +40,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * <p><b>Run.</b> 3 nodes for even seeds, 5 for odd ones, on the hostile network. {@value #CLIENTS}
  * clients do reads, writes and deletes on {@value #KEYS} keys for {@value #WORKLOAD_MS} ms of
  * simulated time while a nemesis, every 300–1200 ms, crashes or restarts a node (at most a minority
- * down), cuts off the leader or a random minority (replacing the previous partition), or heals the
- * network. Then everything heals, every node restarts, and
- * a final read of every key goes through the leader. Every fourth seed (a 3-node cluster) also
+ * down), cuts off the leader or a random minority (replacing the previous partition), replaces a
+ * leader that does not notice it (old answers keep reaching it), or heals the network. Then
+ * everything heals, every node restarts, and a final read of every key goes through the leader. Every fourth seed (a 3-node cluster) also
  * takes snapshots every 5–50 entries and sends them in chunks of 16–256 bytes (milestone 6), so
  * compaction and InstallSnapshot happen under the same faults.
  *
@@ -50,7 +50,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * the leader hint of a refusal, and gives up after {@value #CLIENT_TIMEOUT_MS} ms. Every attempt is
  * a separate operation in the history, and every write attempt writes a new value. Only a refusal by
  * a follower ({@code FAILED_PRECONDITION}) counts as certainly failed; everything else, including a
- * timeout, leaves the operation open.
+ * timeout, leaves the operation open. One client only reads: a replaced leader that wrongly keeps
+ * answering reads never makes it wait, so it stays there, while a client that writes times out and
+ * moves on.
  *
  * <p><b>Seeds.</b> {@value #DEFAULT_SEEDS} in CI; more by hand with {@code -Dsim.seeds=N} (and
  * {@code -Dsim.firstSeed=S} to start elsewhere).
@@ -66,7 +68,7 @@ class ClusterWorkloadTest {
     static final long CLIENT_TIMEOUT_MS = 1_000;
     /**
      * Fewer successful client operations (reads + writes) in a run make it a "vacuous history". Over
-     * the 200 CI seeds the spread was 73 / 317 / 535 (min / median / max), so 50 leaves room below the
+     * the 200 CI seeds the spread was 111 / 384 / 521 (min / median / max), so 50 leaves room below the
      * worst seed while still failing a run that did almost nothing.
      */
     static final int MIN_SUCCESSFUL_OPS = 50;
@@ -111,7 +113,7 @@ class ClusterWorkloadTest {
         workloadEnd = cluster.now() + WORKLOAD_MS;
         List<SimClient> clients = new ArrayList<>();
         for (int i = 0; i < CLIENTS; i++) {
-            SimClient client = new SimClient("client-" + i, ids.get(random.nextInt(ids.size())));
+            SimClient client = new SimClient("client-" + i, ids.get(random.nextInt(ids.size())), i == 0);
             clients.add(client);
             client.next();
         }
@@ -234,12 +236,14 @@ class ClusterWorkloadTest {
     /** A client: one operation at a time, a short pause between operations. */
     private final class SimClient {
         private final String name;
+        private final boolean readsOnly;
         private String target;
         boolean done;
 
-        SimClient(String name, String target) {
+        SimClient(String name, String target, boolean readsOnly) {
             this.name = name;
             this.target = target;
+            this.readsOnly = readsOnly;
         }
 
         void next() {
@@ -261,7 +265,7 @@ class ClusterWorkloadTest {
             }
             String key = open.get(random.nextInt(open.size()));
             attempts.merge(key, 1, Integer::sum);
-            int dice = random.nextInt(10);
+            int dice = readsOnly ? 0 : random.nextInt(10);
             Call call;
             CompletableFuture<?> result;
             if (dice < 5) {
@@ -337,7 +341,7 @@ class ClusterWorkloadTest {
             int minority = (ids.size() - 1) / 2;
             List<String> down = ids.stream().filter(id -> !cluster.isRunning(id)).toList();
             List<String> up = cluster.runningIds();
-            switch (random.nextInt(5)) {
+            switch (random.nextInt(6)) {
                 case 0 -> {
                     if (down.size() < minority) {
                         String victim = up.get(random.nextInt(up.size()));
@@ -353,10 +357,7 @@ class ClusterWorkloadTest {
                     }
                 }
                 case 2 -> {
-                    Optional<String> leader = up.stream()
-                            .filter(id -> cluster.status(id).role() == Role.LEADER)
-                            .max((x, y) -> Long.compare(cluster.status(x).term(), cluster.status(y).term()));
-                    leader.ifPresent(id -> {
+                    leader(up).ifPresent(id -> {
                         cluster.healAll(); // a new partition replaces the previous one
                         cluster.isolate(id);
                         note("isolate leader " + id);
@@ -378,11 +379,44 @@ class ClusterWorkloadTest {
                     }
                     note("partition " + side);
                 }
+                case 4 -> leader(up).ifPresent(id -> replaceUnnoticed(id, down, minority));
                 default -> {
                     cluster.healAll();
                     note("heal");
                 }
             }
+        }
+
+        private Optional<String> leader(List<String> up) {
+            return up.stream()
+                    .filter(id -> cluster.status(id).role() == Role.LEADER)
+                    .max((x, y) -> Long.compare(cluster.status(x).term(), cluster.status(y).term()));
+        }
+
+        /**
+         * The others replace the leader while it still believes it leads. Check-quorum makes a leader that
+         * is simply cut off step down after 300 ms, too soon for a stale read to be likely. Here the
+         * answers of just enough followers for a majority take 1.5–2.5 s; the other followers keep the leader
+         * in place meanwhile. Then no request passes between the leader and the others any more, but the
+         * old answers keep arriving for as long as they were late.
+         */
+        private void replaceUnnoticed(String leader, List<String> down, int minority) {
+            cluster.healAll(); // a new partition replaces the previous one
+            down.forEach(cluster::start); // the leader needs the other followers until the cut
+            List<String> followers = new ArrayList<>(ids);
+            followers.remove(leader);
+            Collections.rotate(followers, random.nextInt(followers.size()));
+            List<String> slow = followers.subList(0, minority);
+            long extraMs = random.nextLong(1_500, 2_501);
+            slow.forEach(id -> cluster.slowResponses(id, leader, extraMs));
+            note("answers of " + slow + " to leader " + leader + " take " + extraMs + " ms longer");
+            cluster.run(extraMs);
+            for (String other : followers) {
+                cluster.blockRequests(leader, other);
+                cluster.blockRequests(other, leader);
+            }
+            note("no more requests between " + leader + " and the others");
+            cluster.run(extraMs);
         }
 
         private void note(String what) {

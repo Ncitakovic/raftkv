@@ -1,6 +1,6 @@
 # RaftKV design
 
-This document describes what RaftKV does today, how Raft will be added, and the trade-offs behind each decision. It is updated at every milestone.
+This document describes what RaftKV does today, how Raft was added, and the trade-offs behind each decision. It is updated at every milestone.
 
 ## 1. Goals and non-goals
 
@@ -19,6 +19,8 @@ This document describes what RaftKV does today, how Raft will be added, and the 
 
 ## 2. Milestone 1: durable single node (done)
 
+This section describes milestone 1 as it was built. Since then `RaftLog` has replaced `WriteAheadLog` and `RaftKvStore` has replaced `DurableKvStore` (§4.2), and group commit and snapshots have been added (§7). The durability promises below still hold; "Crash recovery" describes the current code.
+
 ### Write path
 
 1. `KeyValueService` validates the request (non-empty key ≤ 1 KiB, value ≤ 1 MiB).
@@ -31,7 +33,7 @@ Because step 3 finishes before step 5, **every acknowledged write is on disk**. 
 
 ### Read path
 
-Reads come straight from the in-memory map in `KvStateMachine`. On a single node this is trivially up to date. In a cluster it is not; see §4.4.
+Reads come straight from the in-memory map in `KvStateMachine`. On a single node this is trivially up to date. In a cluster it is not; see §4.6.
 
 ### Log format
 
@@ -43,9 +45,14 @@ Each record is `[length:int][crc32:int][payload]`, and the payload is `[index:lo
 
 ### Crash recovery
 
-On open, records are replayed from the start. Replay stops at the first record that is incomplete, has an impossible length, or fails its checksum. The file is truncated there and `fsync`'d.
+On open, records are replayed from the start. Replay stops at the first record that is incomplete, has an impossible length, or fails its checksum. What follows decides what that damage is:
 
-Truncating is safe because a record that failed to reach disk intact was never `fsync`'d, so it was never acknowledged. Dropping it cannot lose a write a client was told succeeded.
+- **No intact record after it: a torn tail.** The file is truncated there. This is safe because a record that failed to reach disk intact was never `fsync`'d, so it was never acknowledged.
+- **An intact record after it: not a torn tail.** The damaged record was probably `fsync`'d and acknowledged, and so were the ones after it. The log refuses to open and the file is left as it is. The one exception is a batch (several records, one `fsync`) that lost a disk sector in a power failure while later sectors were written. A lost sector past the old end of the file reads as zeros, so if a sector of the damaged part is all zeros, the file is truncated like any torn tail.
+
+Whatever is left is `fsync`'d before the log is used. A process killed between the write and the `fsync` leaves intact records that are only in the OS cache, and the node is about to report them as stored.
+
+**Known limits.** Damage to the very last record looks the same as a torn write, so it is cut even if that record had been acknowledged. The same goes for damage to a record whose value holds a sector of zeros.
 
 ### Log vs. state machine
 
@@ -62,6 +69,14 @@ The log is the source of truth; the map is derived from it. `KvStateMachine.appl
 | Custom binary log format | Protobuf-encoded records | Fixed layout makes torn-write detection trivial and keeps the log independent of the API schema. |
 
 ## 3. Milestone 2: leader election (done)
+
+This section describes the code as it was at the end of milestone 2. The election rules are still these; later milestones changed the parts around them:
+
+- `AppendEntries` replicates the log, and the last log index and term in a vote request are the real ones (milestone 3, section 4). In a log that a snapshot has emptied, they are those of the snapshot's last entry (section 7).
+- A server without `RAFTKV_PEERS` is a one-member Raft cluster, and `DurableKvStore` is gone (section 4).
+- `RAFTKV_PEERS` may list the node itself; `ClusterConfig` leaves that entry out instead of rejecting it (section 6).
+- Check-quorum: a leader that no majority has answered for 300 ms steps down (section 7). So in scenario d of §3.5 the isolated leader no longer keeps its role until the partition heals.
+- `ClusterElectionTest` has 8 scenarios, each with 50 seeds on a calm and on a hostile network: 800 runs (section 5).
 
 New state on every node, **persisted before answering any RPC**: `currentTerm` and `votedFor`. If these were lost on restart, a node could vote twice in the same term and two leaders could be elected.
 
@@ -81,7 +96,7 @@ Planned node-to-node API (`raft.proto`): `RequestVote(term, candidateId, lastLog
 
 **Why on disk, and before replying.** Take three nodes A, B and C. In term 5, A votes for B, and B now has 2 of 3 votes, so it becomes leader. If A's vote lived only in memory and A restarted, A would forget it, and could then vote for C in the same term 5. C would also have 2 of 3 votes, giving two leaders in one term (split brain). Writing the vote to disk before answering makes "at most one vote per term" survive restarts. A test (`restartedNodeCannotVoteTwiceInTheSameTerm`) reproduces exactly this scenario.
 
-**Atomic overwrite.** The log is append-only, but this file is replaced on each change, and replacing it in place would leave a half-written file after a crash. Each update writes `raft-state.tmp`, fsyncs it, atomically renames it over `raft-state`, and fsyncs the directory. The disk therefore always holds the complete old state or the complete new state. A leftover `.tmp` file at startup means the crash happened before the rename, so it is discarded and the old file is kept.
+**Atomic overwrite.** The log is append-only, but this file is replaced on each change, and replacing it in place would leave a half-written file after a crash. Each update writes `raft-state.tmp`, fsyncs it, atomically renames it over `raft-state`, and fsyncs the directory. If any of these steps fails, the change fails and the node stops without replying (§3.4); only on Windows, which cannot open a directory to fsync it, is that last step skipped. The disk therefore always holds the complete old state or the complete new state. A leftover `.tmp` file at startup means the crash happened before the rename, so it is discarded and the old file is kept. A crash can also fall between the rename and the directory fsync, so a state file found at startup has its directory fsync'd before the node uses it.
 
 **Corruption fails loudly.** The log may drop a torn tail record because it was never acknowledged. Here the reverse holds: silently resetting to "term 0, no vote" could let the node vote twice. A state file that fails its CRC32 check stops the node with an error instead.
 
@@ -128,7 +143,7 @@ A granted vote is fsync'd by `PersistentState` before `handle` returns. Every re
 - **Stepping down:** any request or response with a higher term moves the node to that term (`advanceTerm`) and makes it a follower, cancelling the heartbeat timer. For an incoming `RequestVote`, `VoteHandler` may raise the term, so `RaftNode` compares `currentTerm` before and after; a vote can be refused and the node still steps down. A valid `AppendEntries` makes a candidate or leader a follower of its sender.
 - **Timer on stepping down:** a candidate keeps its running election timer; a leader has none, so it gets a new one, or it would never start another election.
 
-**Fail-stop on disk errors.** If the term or vote cannot be written, the node logs the error and stops: no reply is sent and no `RequestVote` goes out. Continuing without a durable vote could let it vote twice in one term.
+**Fail-stop on disk errors.** If the term or vote cannot be written, the node logs the error and stops: no reply is sent and no `RequestVote` goes out. Continuing without a durable vote could let it vote twice in one term. On a normal stop, `ExecutorScheduler.close` lets the running task finish instead of interrupting it, because an interrupted fsync would look like a disk error.
 
 Role changes are logged as `node {id} became {ROLE} in term {term}`. A single-node cluster becomes leader on its own vote.
 
@@ -167,6 +182,7 @@ PreVote (§3.6) later changed scenarios c and e and added one more; the table th
 - **Receiver:** changes nothing (term, `votedFor`, election timer) and says yes only if (a) it has not heard a valid `AppendEntries` from a leader within the minimum election timeout (150 ms), and (b) the sender's log is at least as up to date as its own (the same check as a real vote). A leader always says no.
 - **Sender:** with a majority of yeses (its own included) it becomes a candidate and runs a real election, which works exactly as before. Without a majority, the next timeout starts another PreVote round **in the same term**. A PreVote round is matched to its replies by a round counter, because the term does not change.
 - **Replies do not move terms.** A PreVote reply carrying a higher term does not make the sender a follower; only real RPCs apply "higher term → follower". The sender learns the newer term from the leader's next heartbeat or from a real `RequestVote`. (etcd adopts the term from a refused PreVote reply; either choice is safe, because terms only affect safety through real votes.)
+- **An older term is no reason to refuse.** The receiver does not compare the PreVote's term with its own. A node can be behind in terms but have the only log that can win; because replies do not move terms, refusing it would leave the cluster without a leader. Its PreVote passes, its real `RequestVote` is refused with the newer term, and it wins in a later round.
 - **Real votes are unchanged.** `VoteHandler.handle` keeps the same rules and refuses a PreVote; `handlePreVote` writes nothing to disk.
 
 **Why it works.** A node can now raise its term only if a majority would vote for it, which needs a majority that has lost contact with the leader. A restarted or reconnected node whose peers still hear the leader stays a pre-candidate in its old term until the leader's heartbeat reaches it, and then it follows. Rule (a) needs a clock, so `Scheduler` got `nowMillis()` (monotonic; `FakeScheduler` time in tests). `Role` got `PRE_CANDIDATE`, and the log shows `node {id} became PRE_CANDIDATE in term {term}`.
@@ -271,13 +287,13 @@ As built (`AppendEntriesHandler`; the term checks stay in `RaftNode`, which wire
 As built:
 
 - **`RaftNode` owns the log.** It takes a `RaftLog` and a `StateMachine` (`KvStateMachine` implements it) instead of the milestone-2 `lastLogIndex`/`lastLogTerm` suppliers, and builds its `VoteHandler` and `AppendEntriesHandler` from them. `lastLogTerm` in `RequestVote` is now the real term of the last entry.
-- **Sending.** Each follower gets the entries from its `nextIndex` on, at most 64 per request, with `leaderCommit`. The leader sends at once after every append (a proposal or its NOOP), after every success that leaves the follower behind, and after every rejection that moves `nextIndex` back; otherwise every 50 ms, which is also the heartbeat. More than one request to the same follower can be in flight. That is harmless, because the follower's rules are idempotent (§4.3).
+- **Sending.** Each follower gets the entries from its `nextIndex` on, at most 64 per request and at most 1 MiB of them (a single larger entry goes alone), with `leaderCommit`. The byte limit keeps a request under gRPC's 4 MiB message limit: a value may be 1 MiB, and a follower that refused every request would never catch up. The leader sends at once after every append (a proposal or its NOOP), after every success that leaves the follower behind, and after every rejection that moves `nextIndex` back; otherwise every 50 ms, which is also the heartbeat. More than one request to the same follower can be in flight. That is harmless, because the follower's rules are idempotent (§4.3).
 - **Replies.** A reply counts only if the leader is still leader in the term the request was sent in. `matchIndex` only goes up, so a late reply cannot lower it. `nextIndex` moves back to `conflict_index`, but never below `matchIndex + 1`, and a stale rejection never moves it forward.
 - **Commit.** The leader looks for the highest index `n > commitIndex` held by a majority, counting its own log, which is fsync'd before anything is sent. It stops at the first entry from an older term, because terms only go down towards the start of the log, so no older entry is ever counted directly.
 - **Commit index after a restart.** It is not stored. A restarted node starts with an empty state machine and re-applies the log from index 1 as it learns the commit index: a leader through its NOOP, a follower through `leader_commit`.
 - **Failures.** A proposal to a node that is not the leader fails with `NotLeaderException` (with the leader ID if known; nothing written). A proposal whose leader steps down or stops fails with `OutcomeUnknownException` (§4.5). If writing the log fails, the node stops. An AppendEntries that would delete a committed entry stops the node too, instead of losing an acknowledged write.
 - **Server wiring.** The server opens `raft-log` next to the term and vote; since step 6 every client write goes through it (§4.7).
-- **Tests.** `RaftNodeReplicationTest` has 17 tests: NOOP, majority commit, Figure 8 at the unit level, late and stale replies, catching up from `conflict_index`, batching, proposals on a leader, a follower and a single node, step-down and stop, follower apply, rebuilding after a restart, and refusing to delete a committed entry.
+- **Tests.** `RaftNodeReplicationTest` covers: NOOP, majority commit, Figure 8 at the unit level, late and stale replies, catching up from `conflict_index`, batching by count and by size, proposals on a leader, a follower and a single node, step-down and stop, follower apply, rebuilding after a restart, and refusing to delete a committed entry.
   - **Mutation check:** dropping the current-term rule fails the Figure 8 test, and not failing proposals on step-down fails the step-down test.
   - **Test harness:** `junit-platform.properties` now sets a 60 s timeout per test, so a future that a bug never completes fails the test instead of hanging the build. A mutation run did hang this way.
 
@@ -442,6 +458,15 @@ Follow-up (on the step-2 branch, at the user's request):
 - **PreVote as the only protection.** A new scenario, *restarted follower with an up-to-date log*: a follower that holds the leader's whole log crashes, nothing is written while it is down, and after the restart the others' requests to it stay blocked (as in the old-leader scenario). Its last entry equals everyone's, so the log check would grant it a vote; only "I still hear a leader" refuses it. The PreVote mutation fails it **50 / 50 on both networks**; correct code passes all 100 runs.
 - **Duplicated responses are not modelled.** In the RPC model a `RaftTransport` call completes one future, and a gRPC unary call has at most one response, so a second response can never reach `RaftNode`. The real-world way to get two grants from one peer is two separate calls in one round (a retry), and `RaftNode` makes none: one RequestVote per peer per term (`becomeCandidate`, the only sender, raises the term first), one PreVote per peer per round (`preVoteRound`), no retry in `send`; the "retry at once" in `GrpcRaftTransport` only resets the connection back-off, and no gRPC retry policy is configured. So counting votes per response instead of as a `Set` of peers is an **equivalent mutant** today. A comment at the vote counting code says to add a test where the same peer grants twice if retries within a round are ever added. Read confirmations are different: a leader sends a peer many AppendEntries, so counting per response instead of per peer is caught (table above).
 
+**Check after milestone 6** (audit; every mutation above and in §5.3 that needs no Docker was run again, not committed). Check-quorum (§7, step 4) makes a leader that no majority answers step down after 300 ms, which hides some of these bugs:
+
+- The two scenarios for the step-6 mutation had weakened without anyone noticing: the old leader had often stepped down before the read arrived, so the read was simply refused. The mutation failed late answer 41 / 32 and 5-node minority leader 44 / 29 (calm / hostile, of 50). Now one follower's old answers arrive very late, one every 100 ms (`trickleHeldResponses`), which satisfies check-quorum, and each run asserts that the old leader still leads when the read is sent. The mutation fails **50 / 50 in both scenarios** again.
+- **"Answer reads without a confirmation round" was no longer caught by the random workload**: 0 of 200 seeds (16 before check-quorum). The directed tests still caught it: `ClusterHistoryTest` 86 of 100 client histories, late answer and minority leader 50 / 50 each, deposed leader 48 / 42.
+- **The workload was therefore strengthened.** (1) A new random fault replaces a leader that does not notice it: the answers of just enough followers for a majority take 1.5–2.5 s longer (`slowResponses`), then no request passes between the leader and the others any more, while the old answers keep arriving and satisfy check-quorum. (2) One of the four clients only reads. With the fault alone (1–2 s) the old-answers mutation failed only 4 of 200 seeds: a client that writes waits for its timeout on the old leader and moves on, so few were left there to read. Now, over the 200 CI seeds, reads without a confirmation round fail **72**, and counting answers to requests sent before the read, which the workload had never caught, fails **84**. Correct code passes all 200.
+- "Get served locally only on a node that believes it is leader" fails `ClusterHistoryTest` 87 of 100 (100 before), and the double mutation of §5.3 98 of 100 (100 before; 100 with the invariants on). The other results still hold: vote twice 194 of 800, PreVote 50 / 50 and 11 / 12, old-term entries 50 / 50, no truncate 50 / 50, 50 / 50 and 50 / 49, reads before the NOOP 44 / 44, confirmations per response 50 / 50, Get served locally on every node 100 of 100, `ChaosClient` 5 tests and 1 test.
+- **New invariant: no node stops itself.** A `RaftNode` that finds its state inconsistent stops; to the others it only looked unreachable. With a mutation that stops a follower on a very old request, 4 of 40 workload seeds failed only through this check.
+- The checker agreed with an independent brute-force search on 300,000 random histories of 2–7 operations (one-off check, not in the repository).
+
 ### 5.3 Client histories and the checker (done)
 
 - **History.** For every client operation: the call time, the completion time, and the outcome (`ok` with the value read or written, `fail` when nothing can have happened, e.g. `FAILED_PRECONDITION`, `INVALID_ARGUMENT`, or `open` for "outcome unknown" and timeouts).
@@ -468,9 +493,9 @@ As built (step 2), in test code, package `io.github.ncitakovic.raftkv.history`:
 As built (step 3):
 
 - **`ClusterWorkloadTest`**: 4 concurrent clients, 8 keys, 6 s of simulated time on the hostile network; 3 nodes for even seeds, 5 for odd ones. **200 seeds in CI**; more with `-Dsim.seeds=N` (`-Dsim.firstSeed=S` to start elsewhere). Clients send to the node they believe leads, follow the leader hint of a refusal, give up after 1 s, and pause 10–60 ms between operations; every attempt is its own operation, every write attempt writes a new value. 50% reads, 40% writes, 10% deletes; at most 90 attempts per key, so a key stays under the checker's limit of 100 even with the final read.
-- **Nemesis**, every 300–1200 ms: crash a node (at most a minority down), restart one, cut off the current leader, cut off a random minority, or heal. A new partition replaces the previous one: in a first version partitions piled up, and one seed spent 4.5 s with no majority anywhere (safe, but the run checked almost nothing). Then everything heals, every node restarts, and a final read of every key goes through the leader.
+- **Nemesis**, every 300–1200 ms: crash a node (at most a minority down), restart one, cut off the current leader, cut off a random minority, or heal (and, since the audit, replace a leader that does not notice it, §5.2). A new partition replaces the previous one: in a first version partitions piled up, and one seed spent 4.5 s with no majority anywhere (safe, but the run checked almost nothing). Then everything heals, every node restarts, and a final read of every key goes through the leader.
 - **Outcomes, as the real client will see them**: only `NotLeaderException` (`FAILED_PRECONDITION`) is a certain failure; everything else, every kind of `UNAVAILABLE` and every timeout, leaves the operation open. The step-2 scenario was changed to the same rule (it had counted "node not running" as failed).
-- **History statistics.** Every run counts its clients' operations (final reads excluded): ok / certainly failed / open, for reads and writes (deletes included) separately. A run with fewer than **50 successful operations** fails with "vacuous history". At the end the test prints the totals, the spread and the worst seed. Over the 200 CI seeds:
+- **History statistics.** Every run counts its clients' operations (final reads excluded): ok / certainly failed / open, for reads and writes (deletes included) separately. A run with fewer than **50 successful operations** fails with "vacuous history". At the end the test prints the totals, the spread and the worst seed. Over the 200 CI seeds (measured in milestone 4; since the audit, §5.2: min 111, median 384, max 521):
 
   | | ok | certainly failed | open |
   |---|---|---|---|
@@ -592,6 +617,7 @@ As built (step 6):
 - **Duplication may expose a handler that is not idempotent.** That is what it is for; see the stop rule.
 - **The leader hint is only a node ID**, so the test clients need a map from ID to address. `RAFTKV_ADVERTISED_ADDRESS` stays future work (§4.9).
 - **Not covered:** clock jumps, disk faults (torn writes on a real file system, full disk, fsync lying), packet-level faults that need `NET_ADMIN`, more than 5 nodes.
+- **A missing fsync is not caught.** A simulated crash and `docker kill` both end the process, not the machine: bytes that were written but not fsync'd survive. The order "fsync, then answer" rests on code review and on the count of append fsyncs in `RaftNodeGroupCommitTest`.
 
 ## 6. Milestone 5: Kubernetes (done)
 
@@ -639,7 +665,7 @@ As built (step 1):
 - **`ClusterConfig.fromEnv`**: `RAFTKV_PEERS` may list this node; its entry is validated like the others, then left out. A list with only this node gives a one-member cluster. The `ClusterConfig` constructor still refuses this node among its peers (a programming error there).
 - **`StatusListener`** (package `raft`): `RaftNode.setStatusListener` is told on the Raft thread about every **change** of the published `RaftStatus` (role, term, known leader; an unchanged status is not reported again) and, once, when the node **stops**, by `stop()` or by fail-stop. No polling.
 - **`HealthReporter`** (package `server`) turns that into the two health services:
-  - `""` (liveness): `NOT_SERVING` until the servers listen, then `SERVING`; **`NOT_SERVING` again if the node stops** while the process lives on, i.e. after a fail-stop (an unwritable disk or an inconsistent log). Without this, Kubernetes would keep a pod that can no longer take part in Raft. This is a small addition to the plan, which said only "the process is up"; a partitioned node still stays live.
+  - `""` (liveness): `NOT_SERVING` until the servers listen, then `SERVING`; **`NOT_SERVING` again if the node stops** while the process lives on, i.e. after a fail-stop (an unwritable disk or an inconsistent log). Without this, Kubernetes would keep a pod that can no longer take part in Raft. This is a small addition to the plan, which said only "the process is up"; a partitioned node still stays live. A stop is final: a node that fails while it starts (e.g. an unreadable snapshot) may stop on the Raft thread before the main thread reports the servers as listening, and must not turn `SERVING` then (found in a later audit: it did, and Kubernetes would have kept the dead pod).
   - `raftkv-quorum` (readiness): `SERVING` exactly when the status names a leader (`leaderId` present), which `RaftNode` only keeps for the current term: the node is the leader, or a follower that has heard the leader of its term. Not ready while starting, campaigning, or after moving to a newer term whose leader it has not heard yet.
 - **Tests** (+15):
   - `ClusterConfigTest` +3: own entry left out, only-this-node, constructor still strict; invalid own entries and a duplicate own entry are still refused;
@@ -721,7 +747,7 @@ Setting that system property to 0 was tried first and made things worse: a looku
 
 As built (step 3):
 
-- **`KubernetesIT`** (package `chaos`, Maven profile `k8s`) runs against a cluster that already runs `deploy/k8s` (`up.sh`); `-Dk8s.context` picks the kube context (default `kind-raftkv`). Five rounds, in this order, each on fresh keys:
+- **`KubernetesIT`** (package `chaos`, Maven profile `k8s`) runs against a cluster that already runs `deploy/k8s` (`up.sh`; since milestone 6 with `SNAPSHOT_THRESHOLD=50`, because every round must take a snapshot); `-Dk8s.context` picks the kube context (default `kind-raftkv`). Five rounds, in this order, each on fresh keys:
 
   | Round | Fault | Took effect when |
   |---|---|---|
@@ -844,7 +870,7 @@ As built (step 2):
 
 - **`RaftLog` version 2**: the header holds `baseIndex` and `baseTerm`; `lastIndex`, `lastTerm`, `termAt`, `entry`, `entriesFrom` and `truncateFrom` count from the base (`termAt(base)` is the base term; below it is gone). `compactUpTo(index, term)` checks the term at `index`, writes the entries after it to `raft-log.tmp`, fsyncs and renames over the log (the open file is closed first: Windows cannot rename over an open file). `resetTo(index, term)` empties the log after a new base (for a log that does not hold the snapshot's last entry; step 3 uses it for `InstallSnapshot`). A leftover `raft-log.tmp` is deleted on open. A version-1 file opens with base 0 and keeps being appended to as it is; its first compaction rewrites it as version 2. An impossible base on disk (index without term) refuses to open.
 - **`RaftConfig.snapshotThreshold`** (0 = never), **`SnapshotStore`** (load/save; `inDirectory(dir)` uses `SnapshotFile`), and a second `RaftNode` constructor with the store and a **snapshot writer** (`Executor`). The old constructor stays for nodes without snapshots and refuses a threshold.
-- **Taking a snapshot** (`RaftNode.maybeTakeSnapshot`, after every apply): when `lastApplied - snapshotIndex >= threshold` and none is in progress, the Raft thread captures `lastApplied`, its term and `stateMachine.snapshot()`; the writer encodes and saves; back on the Raft thread the log is compacted to it, and the next snapshot starts at once if the threshold is reached again. A failed save stops the node (fail-stop, like a failed log write). A snapshot saved after the node stopped is not compacted to; the next start does it.
+- **Taking a snapshot** (`RaftNode.maybeTakeSnapshot`, after every apply): when `lastApplied - snapshotIndex >= threshold` and none is in progress, the Raft thread captures `lastApplied`, its term and `stateMachine.snapshot()`; the writer encodes and saves; back on the Raft thread the log is compacted to it, and the next snapshot starts at once if the threshold is reached again. A failed save, an `Error` such as `OutOfMemoryError` included, stops the node (fail-stop, like a failed log write). A snapshot saved after the node stopped is not compacted to; the next start does it.
 - **Start** (`recoverFromSnapshot`, on the Raft thread before the first timer): no snapshot but a base above 0, or a base past the snapshot, stops the node (entries would be missing). Otherwise, if the log still holds the snapshot's last entry it is compacted up to it (crash between saving and compacting), and if not, the log is started again after it; the state machine is restored, and `commitIndex = lastApplied = snapshot index`.
 - **Follower** (`AppendEntriesHandler`): a request that starts below the base is checked from the base on (everything up to it is committed, so it matches every leader); entries up to the base are skipped. A leader with another term at the base contradicts a committed entry: `IllegalStateException`, the node stops. The conflict index never goes below base + 1.
 - **Leader**: a follower whose `nextIndex` is at or below the base gets nothing until step 3 adds `InstallSnapshot`. That is why **the default threshold stays 0 (off) in this step**, in `RaftKvServer` (`RAFTKV_SNAPSHOT_THRESHOLD`, default 0) and in the simulations; step 3 turns it on (default 10 000) and runs the simulations with thresholds of 5–50. **Deviation from the step table**: the simulations with small thresholds move from step 2 to step 3, because without `InstallSnapshot` a follower that falls behind a compacted leader could never catch up, so those runs would fail for a reason that is not a bug.
@@ -876,7 +902,7 @@ As built (step 5):
 
 - **Tool** (test code, package `bench`): `LoadRunner` (closed-loop clients on their own threads, which start together; warm-up and a measured period on an injected clock; only operations that start in the measured period count; failures counted by kind), `Latencies` (nearest-rank percentiles), `LeaderClient` (gRPC, follows the leader named in `raftkv-leader-id`, otherwise moves to the next node; three rounds over all nodes before giving up), `BenchReport` (the Markdown tables). **`BenchmarkIT`**, in the `bench` Maven profile and never on CI, starts a fresh `DockerCluster` for each of 1, 3 and 5 nodes, with group commit off and then on. It runs 16 clients doing `Put`s of 100-byte values (5 s warm-up, 20 s measured), then `Get`s. It records leaders elected during each measurement by counting `became LEADER` in the containers' logs. Failover on 3 nodes: `docker kill` the leader, then time until a survivor acknowledges a `Put`, 20 times. `DockerCluster` takes extra environment variables (here `RAFTKV_GROUP_COMMIT`) and counts lines in the nodes' logs. `docker-compose.cluster5.yml` gives a 5-node cluster to try by hand.
 - **Results** (`docs/BENCHMARKS.md`, raw output in `docs/benchmarks/`): group commit gives about 8× more `Put`/s on one node (158 → 1 243) and about 4× on 3 and 5 nodes (65 → 251, 59 → 233). Reads are about 9 600/s on one node and about 4 400–4 900 and 3 100/s on 3 and 5 nodes. Failover has a median of 511 ms and a maximum of 681 ms over 20 rounds. Docker Desktop on Windows; relative numbers.
-- **Repeatability**: three full runs and a partial fourth (stopped when the machine ran low on memory). The ratios hold in every run; absolute numbers move by up to about 30%, `Get` more. Runs 1 and 2 had failed `Put`s (64, 63 and 32 in three configurations) before the tool recorded failure kinds and new leaders. Runs 3 and 4 had none and no leader change, so the cause was not observed; the document reports this. Two first failover rounds took 2.6 and 3.1 s; the others took 0.43–0.71 s.
+- **Repeatability**: three full runs and a partial fourth (stopped when the machine ran low on memory). The gain from group commit holds in every run (8–10× on one node, 4–5× on 3 and 5); absolute numbers move by up to about 30% between runs 3 and 4, and one configuration each in runs 1 and 2 reached only about 50–60% of what the others gave. Runs 1 and 2 had failed `Put`s (64, 63 and 32 in three configurations) before the tool recorded failure kinds and new leaders. Runs 3 and 4 had none and no leader change, so the cause was not observed; the document reports this. Two first failover rounds took 2.6 and 3.1 s; the others took 0.43–0.71 s.
 - Tests: `LatenciesTest` (4), `LoadRunnerTest` (3), `BenchReportTest` (2), `LeaderClientTest` (3, in-process gRPC: following the named leader, moving on, giving up).
 
 As built (step 6):
@@ -900,6 +926,19 @@ As built (step 6):
 - **The whole state is copied in memory** for a snapshot and held whole by a follower installing one. Fine for this store's size; a production store would stream it.
 - **Benchmarks on Docker Desktop on Windows** measure this machine (fsync through a VM); the document reports them as relative numbers.
 - **CI time**: snapshots in the simulations add little; benchmarks run by hand, not in CI.
+
+### 7.6 Audit after milestone 6
+
+Every milestone was checked again against its promises (branch `milestone-6/audit`). What was wrong and is fixed, each with a test that failed before:
+
+- **Damage in the middle of the log** cut acknowledged entries silently; the log now refuses to open (section 2).
+- **State found on start was not forced to disk** (log records, the rename of `raft-state`), and a **failed directory fsync** was only logged at debug level. Both could undo something the node had already answered for. The same error now also stops the node when a snapshot or a log compaction is written.
+- **`AppendEntries` had no size limit**: several 1 MiB values in one request passed gRPC's 4 MiB limit, so followers refused it and the leader lost its majority. A request now carries at most 1 MiB of entries, or one larger entry (§4.4).
+- **A node that stopped while starting** could report itself alive forever (section 6).
+- **An `Error` while saving a snapshot** (e.g. `OutOfMemoryError`) blocked every later snapshot; it now stops the node.
+- **Closing the node could interrupt a disk write**, which looked like a disk error; it now waits up to 5 s for the running work.
+- **Tests that had lost their effect**: the vote-twice scenario (section 3) and the two stale-read scenarios, which check-quorum had weakened (§5.2).
+- **The random workload no longer caught stale reads** (0 of 200 seeds, 16 before check-quorum). A new fault and a client that only reads bring it to 72 of 200 (§5.2).
 
 ## 8. References
 

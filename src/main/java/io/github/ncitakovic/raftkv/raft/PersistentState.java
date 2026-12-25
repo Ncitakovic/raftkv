@@ -67,9 +67,19 @@ public final class PersistentState implements Closeable {
     /**
      * Loads the state from {@code dir}, or starts at term 0 with no vote if the node has never run.
      *
-     * @throws IOException if the state file exists but is corrupt or unreadable
+     * @throws IOException if the state file exists but is corrupt, unreadable or cannot be made durable
      */
     public static PersistentState open(Path dir) throws IOException {
+        return open(dir, AtomicFiles::fsyncDirectory);
+    }
+
+    /** Fsyncs a directory. */
+    interface DirectorySync {
+        void sync(Path dir) throws IOException;
+    }
+
+    /** Package-private for tests, which record or fail the fsync of the directory. */
+    static PersistentState open(Path dir, DirectorySync directorySync) throws IOException {
         Files.createDirectories(dir);
         Path file = dir.resolve(FILE_NAME);
         Path tmp = dir.resolve(TMP_FILE_NAME);
@@ -85,6 +95,9 @@ public final class PersistentState implements Closeable {
             return new PersistentState(dir, 0, null);
         }
         PersistentState state = decode(dir, Files.readAllBytes(file));
+        // A process killed between the rename and the directory fsync leaves a rename that a power
+        // failure can still undo. From here on the node acts on this state, so make it durable first.
+        directorySync.sync(dir);
         log.info("Loaded Raft state: term {}, votedFor {}", state.currentTerm, state.votedFor);
         return state;
     }

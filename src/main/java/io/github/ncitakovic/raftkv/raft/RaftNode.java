@@ -3,6 +3,7 @@ package io.github.ncitakovic.raftkv.raft;
 import com.google.protobuf.ByteString;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.Entry;
 import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
 import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
@@ -114,6 +115,13 @@ public final class RaftNode {
 
     /** Most entries sent in one AppendEntries; the rest follow as soon as the reply arrives. */
     static final int MAX_ENTRIES_PER_REQUEST = 64;
+
+    /**
+     * Most bytes of entries in one AppendEntries, unless its first entry alone is larger (a value may
+     * be 1 MiB). gRPC refuses messages above 4 MiB, and a follower that refuses every request would
+     * neither catch up nor count as answering the leader.
+     */
+    static final int MAX_ENTRY_BYTES_PER_REQUEST = 1024 * 1024;
 
     private final String selfId;
     private final List<String> peerIds;
@@ -365,7 +373,9 @@ public final class RaftNode {
                     Snapshot snapshot = new Snapshot(index, term, encoder.encode());
                     snapshots.save(snapshot);
                     then = () -> onSnapshotSaved(snapshot);
-                } catch (IOException | RuntimeException e) {
+                } catch (Exception | Error e) {
+                    // An Error too (e.g. OutOfMemoryError): unhandled, it would leave snapshotInProgress
+                    // set for good, so no later snapshot could be taken or installed.
                     then = () -> onSnapshotFailed(e);
                 }
                 try {
@@ -402,10 +412,10 @@ public final class RaftNode {
         maybeTakeSnapshot(); // entries applied meanwhile may already reach the threshold again
     }
 
-    private void onSnapshotFailed(Exception e) {
+    private void onSnapshotFailed(Throwable e) {
         snapshotInProgress = false;
         if (!stopped) {
-            failStop(e);
+            failStop(e instanceof Exception ex ? ex : new IOException("could not save a snapshot", e));
         }
     }
 
@@ -971,8 +981,14 @@ public final class RaftNode {
                 .setPrevLogIndex(prev)
                 .setPrevLogTerm(raftLog.termAt(prev))
                 .setLeaderCommit(commitIndex);
+        long entryBytes = 0;
         for (LogEntry entry : raftLog.entriesFrom(next, MAX_ENTRIES_PER_REQUEST)) {
-            request.addEntries(EntryCodec.toProto(entry));
+            Entry encoded = EntryCodec.toProto(entry);
+            entryBytes += encoded.getSerializedSize();
+            if (request.getEntriesCount() > 0 && entryBytes > MAX_ENTRY_BYTES_PER_REQUEST) {
+                break;
+            }
+            request.addEntries(encoded);
         }
         AppendEntriesRequest built = request.build();
         long seq = ++requestSeq;

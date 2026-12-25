@@ -37,7 +37,7 @@ Usput je dodat i **check-quorum**: leader koji 300 ms nije čuo većinu sam odst
 - `log/SnapshotFile.java`: format fajla `snapshot` ("RSNP", verzija, indeks, term, dužina, podaci, CRC32). Upis ide preko `snapshot.tmp`, `fsync` i atomskog rename-a. `load` (`:81`) odbija oštećen fajl.
 - `log/AtomicFiles.java`: atomsko premeštanje fajla plus `fsync` direktorijuma (koriste ga i snapshot i log i `PersistentState`).
 - `log/RaftLog.java`: format v2 ima osnovu (base indeks i term) u zaglavlju. `compactUpTo` (`:323`) briše zapise do osnove. `resetTo` (`:342`) briše ceo log i počinje posle snapshot-a. Oba prepisuju fajl preko privremenog fajla i rename-a. `append(List)` (`:250`) upisuje više zapisa uz jedan `fsync`.
-- `store/StateMachine.java` i `store/KvStateMachine.java`: `snapshot()` (`:66`) vraća enkoder stanja (ključevi sortirani, pa je kodiranje determinističko), a `restore` zamenjuje mapu.
+- `raft/StateMachine.java` i `store/KvStateMachine.java`: `snapshot()` (`:66`) vraća enkoder stanja (ključevi sortirani, pa je kodiranje determinističko), a `restore` zamenjuje mapu.
 - `raft/SnapshotStore.java`: gde se snapshot čuva (direktorijum čvora, ili nigde u testovima).
 
 **Raft (`raft/RaftNode.java`):**
@@ -69,7 +69,7 @@ Usput je dodat i **check-quorum**: leader koji 300 ms nije čuo većinu sam odst
 Prag je 10 000 (u testovima 5–50). Čvor je upravo primenio zapis 10 000.
 
 1. `maybeTakeSnapshot`: `lastApplied − osnova ≥ prag`, a nijedan snapshot se trenutno ne piše. Na **Raft niti** se uzme stanje mape (`stateMachine.snapshot()`) i zapamti indeks i term (10 000, recimo term 3). To mora na Raft niti, jer samo ona menja stanje; tako su stanje i indeks sigurno usklađeni.
-2. Kodiranje i upis idu na **writer niti** (da Raft nit ne čeka disk): `SnapshotFile.save` piše `snapshot.tmp`, radi `fsync`, preimenuje u `snapshot` i radi `fsync` direktorijuma.
+2. Kodiranje i upis idu na **writer niti** (da Raft nit ne čeka disk): `SnapshotFile.write` piše `snapshot.tmp`, radi `fsync`, preimenuje u `snapshot` i radi `fsync` direktorijuma.
 3. Writer vrati rezultat Raft niti: `onSnapshotSaved`. Tek sada `RaftLog.compactUpTo(10000, 3)` prepiše log fajl tako da počinje od osnove 10 000.
 4. Redosled je bitan: **prvo snapshot, pa skraćivanje.** Ako čvor padne između, ostaje ceo log i novi snapshot, što je u redu. Obrnut redosled bi mogao da ostavi skraćen log bez snapshot-a, a to su izgubljeni podaci.
 5. Ako upis snapshot-a ne uspe, čvor se zaustavlja (fail-stop), kao i kad ne uspe upis loga.
@@ -126,7 +126,7 @@ Dodatno, simulacija posle svakog koraka proverava da je **svako vraćeno stanje*
 
 ## 5. Šta testovi dokazuju, a šta NE
 
-**Ukupno:** `./mvnw verify` daje 2747 testova, 0 grešaka (bilo je 2524 posle milestone-a 5). Plus `-Pchaos` (6 Docker rundi), `-Pk8s` (5 Kubernetes rundi) i `-Pbench` (merenja, ručno).
+**Ukupno:** `./mvnw verify` daje 2768 testova, 0 grešaka (bilo je 2524 posle milestone-a 5). Plus `-Pchaos` (6 Docker rundi), `-Pk8s` (5 Kubernetes rundi) i `-Pbench` (merenja, ručno).
 
 **Dokazuju:**
 - **Snapshot-ovi ne gube podatke i ne kvare Raft**, ni pod kvarovima:
@@ -162,7 +162,7 @@ Dodatno, simulacija posle svakog koraka proverava da je **svako vraćeno stanje*
 - **Snapshot je u memoriji i kodira se u celini.** Za veliko stanje trebalo bi strimovati snapshot na disk i sa diska.
 - **Follower sklapa chunk-ove u memoriji**, ne u `snapshot.tmp` kako je prvobitno planirano (odstupanje je zapisano u DESIGN-u).
 - **ReadIndex nije grupisan:** svako čitanje pokreće svoj krug `AppendEntries`. Grupisanjem bi više čitanja delilo jedan krug.
-- **Nema pipelining-a** `AppendEntries`: leader čeka odgovor pre sledećeg batch-a ka istom follower-u.
+- **Nema pravog pipelining-a** `AppendEntries`: leader šalje novi batch i pre odgovora na prethodni, ali svaki zahtev kreće od poslednjeg potvrđenog zapisa, pa ponavlja zapise koji su još na putu.
 - **Nema leadership transfer-a ni promene članstva** (isto kao posle milestone-a 5).
 - **Merenja su na jednoj mašini.** Za prave brojke trebalo bi pokrenuti čvorove na zasebnim Linux mašinama.
 
@@ -205,7 +205,7 @@ Sve komande se pokreću iz korena projekta (u Git Bash-u).
 ./mvnw -q package -DskipTests
 RAFTKV_SNAPSHOT_THRESHOLD=5 RAFTKV_DATA_DIR=/tmp/raftkv-s java -jar target/raftkv.jar &
 for i in $(seq 1 12); do grpcurl -plaintext -d "{\"key\":\"k$i\",\"value\":\"MQ==\"}" localhost:50051 raftkv.v1.KeyValue/Put; done
-ls -l /tmp/raftkv-s        # snapshot, raft-log (manji nego bez snapshot-a), state
+ls -l /tmp/raftkv-s        # snapshot, raft-log (manji nego bez snapshot-a), raft-state
 # ugasi proces, pokreni ga ponovo: u logu "restored Snapshot[...]", a Get vraća sve ključeve
 ```
 

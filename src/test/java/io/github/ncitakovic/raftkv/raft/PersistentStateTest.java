@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -108,6 +110,25 @@ class PersistentStateTest {
         assertEquals(7, restarted.currentTerm());
         assertEquals(Optional.of("B"), restarted.votedFor());
         assertFalse(Files.exists(dir.resolve(PersistentState.TMP_FILE_NAME)));
+    }
+
+    /**
+     * A process killed between the rename and the directory fsync leaves a rename that a power failure can
+     * still undo. The restarted node acts on the state it finds, so it must make that rename durable first.
+     */
+    @Test
+    void stateFoundOnOpenIsMadeDurableBeforeItIsUsed() throws IOException {
+        PersistentState state = PersistentState.open(dir);
+        state.advanceTerm(5);
+        state.voteFor("B");
+
+        List<Path> synced = new ArrayList<>();
+        assertEquals(Optional.of("B"), PersistentState.open(dir, synced::add).votedFor());
+
+        assertEquals(List.of(dir), synced);
+        assertThrows(IOException.class, () -> PersistentState.open(dir, d -> {
+            throw new IOException("disk error");
+        }));
     }
 
     @Test

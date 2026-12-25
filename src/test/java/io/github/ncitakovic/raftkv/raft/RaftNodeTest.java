@@ -445,6 +445,22 @@ class RaftNodeTest {
         assertEquals(0, state.currentTerm());
     }
 
+    /**
+     * The sender may be behind in terms but ahead in its log, and then only it can win. A PreVote reply
+     * does not teach it our term, so refusing here would leave two such nodes without a leader forever.
+     */
+    @Test
+    void preVoteFromANodeInAnOlderTermIsGrantedAndItsRealVoteTeachesItOurTerm() throws Exception {
+        startNode(List.of("n2", "n3"));
+        requestVoteFrom("n3", 5, 0, 0);
+
+        assertTrue(preVoteFrom("n2", 3, 4, 2).getVoteGranted());
+
+        RequestVoteResponse real = requestVoteFrom("n2", 3, 4, 2);
+        assertFalse(real.getVoteGranted());
+        assertEquals(5, real.getTerm());
+    }
+
     // ---- leader steps down ----
 
     @Test
@@ -575,6 +591,27 @@ class RaftNodeTest {
                 node.onAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("n2").build());
         scheduler.runPending();
         assertThrows(ExecutionException.class, reply::get, "a stopped node does not reply");
+    }
+
+    @Test
+    void nodeThatCannotPersistItsVoteStopsWithoutReplying() throws Exception {
+        startNode(List.of("n2", "n3"));
+        Files.delete(stateDir);
+
+        assertThrows(ExecutionException.class, () -> requestVoteFrom("n2", 1, 0, 0), "a vote that is not durable");
+
+        assertEquals(List.of("stopped"), events);
+        assertThrows(ExecutionException.class, () -> requestVoteFrom("n3", 1, 0, 0), "a stopped node does not vote");
+    }
+
+    @Test
+    void nodeThatCannotPersistANewerTermStopsWithoutAnsweringTheLeader() throws Exception {
+        startNode(List.of("n2", "n3"));
+        Files.delete(stateDir);
+
+        assertThrows(ExecutionException.class, () -> heartbeatFrom("n2", 1));
+
+        assertEquals(List.of("stopped"), events);
     }
 
     @Test

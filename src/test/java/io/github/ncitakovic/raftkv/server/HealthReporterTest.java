@@ -102,6 +102,16 @@ class HealthReporterTest {
     }
 
     @Test
+    void aNodeThatStoppedBeforeTheServersListenIsNeverAlive() {
+        reporter.stopped(); // on the Raft thread, e.g. an unreadable snapshot found while starting
+
+        reporter.serverStarted(); // on the main thread, a moment later
+
+        assertEquals(ServingStatus.NOT_SERVING, check(HealthReporter.LIVENESS));
+        assertEquals(ServingStatus.NOT_SERVING, check(HealthReporter.READINESS));
+    }
+
+    @Test
     void readyMeansKnowingTheLeaderOfTheCurrentTerm() {
         assertTrue(HealthReporter.ready(status(Role.LEADER, 1, "a")));
         assertTrue(HealthReporter.ready(status(Role.FOLLOWER, 1, "a")));

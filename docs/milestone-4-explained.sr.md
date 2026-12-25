@@ -45,7 +45,7 @@ Proizvodni kod se u milestone-u 4 menja samo u komentarima. Novi delovi su u tes
 | `test:history/Operation` | Jedna operacija: klijent, vrsta, ključ, vrednost, poziv, povratak, ishod (`OK`, `FAIL`, `OPEN`) | checker |
 | `test:history/LinearizabilityChecker` | Wing–Gong pretraga sa memoizacijom (Lowe/Knossos), posebno za svaki ključ. Najviše 100 operacija i 5 miliona konfiguracija po ključu. | svi testovi sa istorijom |
 | `test:raft/ClusterHistoryTest` | Prvi test sa istorijom: pisac i tri čitača oko odsečenog leader-a (2 × 50 pokretanja) | — |
-| `test:raft/ClusterWorkloadTest` | 4 klijenta, 8 ključeva, 6 s simuliranog vremena, nemesis (pad, restart, izolacija leader-a, particija, lečenje), 200 seed-ova. Statistika istorije i granica „vacuous history“ (najmanje 50 uspešnih operacija). | — |
+| `test:raft/ClusterWorkloadTest` | 4 klijenta, 8 ključeva, 6 s simuliranog vremena, nemesis (pad, restart, izolacija leader-a, particija, neprimećena zamena leader-a, lečenje), 200 seed-ova. Statistika istorije i granica „vacuous history“ (najmanje 50 uspešnih operacija). | — |
 | `test:chaos/ChaosClient` | Test klijent preko pravog gRPC-a. Prati `raftkv-leader-id`, ponavlja pokušaje i zapisuje svaki pokušaj u istoriju. `pinned(...)` pravi klijenta koji uvek ostaje na jednom čvoru. | Docker test |
 | `test:chaos/DockerCluster` | Testcontainers: 3 kontejnera iz `target/raftkv.jar`. Klijenti ih vide preko bridge mreže, a čvorovi međusobno pričaju preko posebne, **interne** Raft mreže. Ima kill/restart, pause/unpause, disconnect/reconnect i čitanje `raft-log` fajlova iz kontejnera. | `DockerChaosIT` |
 | `test:chaos/DockerChaosIT` | 6 rundi: {kill, pause, odsecanje} × {leader, nasumičan čvor}. Pokreće se sa `./mvnw verify -Pchaos` i u CI job-u `chaos`. | — |
@@ -112,15 +112,15 @@ Stvaran primer iz Docker runde DISCONNECT-LEADER sa mutacijom „Get se služi l
 
 | # | Pravilo | Zašto | Gde |
 |---|---|---|---|
-| 1 | **Otvoreno nije neuspelo.** Sigurno neuspele su samo operacije sa `FAILED_PRECONDITION` od follower-a i `INVALID_ARGUMENT`. Sve ostalo (svaki `UNAVAILABLE`, istek roka, prekinuta veza) ostaje otvoreno. | Upis sa „outcome unknown“ može biti na većini i kasnije commit-ovan. Da ga zovemo neuspelim, checker bi odbio ispravne istorije. Da ga zovemo uspešnim, morao bi da deluje. | `test:chaos/ChaosClient.java:155`–`156`, `171`–`172`, `192`–`195`; `test:raft/ClusterWorkloadTest.java:298` |
+| 1 | **Otvoreno nije neuspelo.** Sigurno neuspele su samo operacije sa `FAILED_PRECONDITION` od follower-a i `INVALID_ARGUMENT`. Sve ostalo (svaki `UNAVAILABLE`, istek roka, prekinuta veza) ostaje otvoreno. | Upis sa „outcome unknown“ može biti na većini i kasnije commit-ovan. Da ga zovemo neuspelim, checker bi odbio ispravne istorije. Da ga zovemo uspešnim, morao bi da deluje. | `test:chaos/ChaosClient.java:155`–`156`, `171`–`172`, `192`–`195`; `test:raft/ClusterWorkloadTest.java:313` |
 | 2 | **Svaki pokušaj upisa piše novu, jedinstvenu vrednost.** | Čitanje tada tačno imenuje upis koji je video, pa checker ne mora da pogađa. Ponovljen pokušaj je posebna operacija. | `test:history/History.java:84` |
 | 3 | **Potvrda čitanja broji peer-e, ne odgovore, i samo za zahteve poslate posle čitanja.** | Odgovor na stari heartbeat ne dokazuje da je čvor i dalje leader. Jedan peer koji odgovori triput nije većina. | `raft/RaftNode.java:124` (`answeredSeq` po peer-u), `263`, `641` |
 | 4 | **Glasovi se broje kao skup peer-a.** | Danas je to „ekvivalentan mutant“: svaki peer dobija jedan RequestVote po termu, a gRPC poziv ima najviše jedan odgovor, pa brojač glasova radi isto. Komentar kaže da treba dodati test ako se ikad uvedu ponovljeni zahtevi u istoj rundi. | `raft/RaftNode.java:107`, `743`–`747` |
 | 5 | **Odbrana u dubini za Figure 8.** Ako se ukloni pravilo „commit samo zapisa iz tekućeg terma“, klijenti i dalje ne vide grešku, jer ih štite još dva pravila. | Upisi iz ranijeg terma su klijentu već javljeni kao „outcome unknown“. Čitanje čeka NOOP novog leader-a. Grešku hvataju samo invarijante, a checker je vidi tek kad se ukloni i čekanje na NOOP (dvostruka mutacija). | `raft/RaftNode.java:678` (pravilo), `241` (čekanje na NOOP), `713` (`failPending`) |
 
 Dodatno, u testovima:
-- **Statistika istorije.** Run sa manje od 50 uspešnih operacija pada sa „vacuous history“ (`test:raft/ClusterWorkloadTest.java:130`). Run u kome skoro ništa nije uspelo ne dokazuje ništa.
-- **Nova particija zamenjuje staru** (`test:raft/ClusterWorkloadTest.java:350`, `361`). Inače se particije gomilaju i klaster dugo nema većinu.
+- **Statistika istorije.** Run sa manje od 50 uspešnih operacija pada sa „vacuous history“ (`test:raft/ClusterWorkloadTest.java:138`). Run u kome skoro ništa nije uspelo ne dokazuje ništa.
+- **Nova particija zamenjuje staru** (`test:raft/ClusterWorkloadTest.java:361`, `372`). Inače se particije gomilaju i klaster dugo nema većinu.
 - **Test proverava i sam kvar:** posle kvara na leader-u vodi drugi čvor, a odsečen čvor i dalje odgovara klijentima (`test:chaos/DockerChaosIT.java:152`–`167`).
 - **Kvar se meri od početka Docker poziva** (`test:chaos/DockerChaosIT.java:307`). Docker poziv traje do 0,7 s, a novi izbori za to vreme već počinju.
 
@@ -135,7 +135,7 @@ Dodatno, u testovima:
   - Pokvarila su se samo tri scenarija, i to oni koji zavise od tačnog vremena: split vote, Figure 8 i pad leader-a sa nepotvrđenim upisima.
   - Ispravljeni su tako što deo pripreme ide na mirnoj mreži. Sigurnost nije bila problem.
 - **Checker radi** (`LinearizabilityCheckerTest`, 33 testa): ručno napisane ispravne i neispravne istorije, otvoreni upisi u svim varijantama, limiti i vremenska granica (20 ključeva × 100 operacija za manje od sekunde).
-- **Istorije u simulaciji su linearizabilne:** `ClusterHistoryTest` 100 pokretanja i `ClusterWorkloadTest` 200 seed-ova. Raspodela uspešnih operacija po run-u je min 73, medijana 317, max 535.
+- **Istorije u simulaciji su linearizabilne:** `ClusterHistoryTest` 100 pokretanja i `ClusterWorkloadTest` 200 seed-ova. Raspodela uspešnih operacija po run-u je min 111, medijana 384, max 521.
 - **Pravi klaster pod pravim kvarovima:** svaka runda je linearizabilna, potvrđeni upisi se čitaju, a logovi se slažu.
   - Lokalno (Windows, Docker Desktop): 10 uzastopnih pokretanja, 60/60 rundi zeleno.
   - Na CI-ju (Linux, Docker 29): 10 uzastopnih pokretanja, 60/60 (ručno pokretanje sa `runs = 10`).
@@ -157,6 +157,11 @@ Dodatno, u testovima:
   - pauziran ili odsečen leader: oko 2,1 s, a to određuje klijentov rok od 2 s;
   - kvar na follower-u: ništa vidljivo.
 
+**Provera posle milestone-a 6.** Tabela iznad važi za kraj milestone-a 4. U milestone-u 6 je dodat check-quorum (leader bez odgovora većine odstupa posle 300 ms), pa se deo grešaka teže vidi:
+- Mutacija „računaj i odgovore na zahteve poslate pre čitanja“ je u simulaciji padala samo u 146 od 200 pokretanja, jer je stari leader često odstupio pre čitanja. Scenariji su popravljeni: stari odgovori jednog follower-a stižu na svakih 100 ms, pa leader ostaje leader. Sada opet pada 200 od 200.
+- Mutaciju M1 (čitanje bez runde potvrde) nasumični workload više nije hvatao (0 od 200), pa je **pojačan**: nova greška zameni leader-a a da on to ne primeti (stari odgovori mu i dalje stižu, sa zakašnjenjem od 1,5 do 2,5 s), a jedan od četiri klijenta samo čita, pa ostaje kod starog leader-a. Sada M1 pada **72 od 200**, a mutacija „računaj i stare odgovore“ **84 od 200**; ispravan kod prolazi svih 200. Hvataju je ciljani testovi: `ClusterHistoryTest` 86 od 100 i scenariji zastarelog čitanja.
+- Simulacija sada pada i kad se neki čvor sam zaustavi zbog greške. Ranije je takav čvor samo izgledao nedostupno.
+
 **Lekcija iz koraka 6: test koji prolazi, ali proverava manje nego što misliš.**
 - Na CI-ju je odsecanje leader-a koštalo samo 0,3 s upisa, a lokalno 2,1 s. Leader ne odstupa sam kad izgubi većinu (nema check-quorum), pa su klijenti morali da dobijaju greške odmah.
 - Uzrok: Docker bira „gateway“ mrežu kontejnera delom po abecednom redu imena mreža i kroz nju objavljuje klijentski port. Testcontainers mreži daje nasumično (UUID) ime. Kad bi to ime došlo pre `bridge`, odsecanje od Raft mreže je odsecalo čvor i od klijenata, pa zastareo leader nije mogao da im se pokaže.
@@ -168,6 +173,7 @@ Dodatno, u testovima:
 - **Skokove sata, kvarove diska, gubitak paketa na nivou TCP-a.**
   - Čvorovi koriste monotoni sat.
   - Diskovi se ne kvare namerno.
+  - Izostavljen `fsync` se ne vidi: i pad u simulaciji i `docker kill` gase proces, ne mašinu, pa upisani a ne-`fsync`-ovani bajtovi prežive.
   - `tc` i `iptables` traže `NET_ADMIN`, pa mrežni kvarovi idu samo kroz `docker network disconnect`, `pause` i `kill`.
 - **Asimetrične particije u Docker-u** (A čuje B, ali B ne čuje A). Postoje samo u simulaciji.
 - **Duplikate upisa.** Ponovljen `Put` posle „outcome unknown“ može da se primeni dvaput. Testovi ga zato beleže kao novu operaciju sa novom vrednošću i ne proveravaju deduplikaciju.
@@ -272,7 +278,7 @@ git checkout -- src/main/java/io/github/ncitakovic/raftkv/store/RaftKvStore.java
 ```
 
 **6. Mutacija koju simulacija hvata, a milestone 3 nije:**
-U `src/main/java/io/github/ncitakovic/raftkv/raft/RaftNode.java` na liniji 263 promeni `> read.afterSeq()` u `> 0` (svaki odgovor u ovom termu se računa, i onaj na zahtev poslat pre čitanja), pa pokreni:
+U `src/main/java/io/github/ncitakovic/raftkv/raft/RaftNode.java`, u metodi `confirmReads` (danas linija 469), promeni `> read.afterSeq()` u `> 0` (svaki odgovor u ovom termu se računa, i onaj na zahtev poslat pre čitanja), pa pokreni:
 ```bash
 ./mvnw test -Dtest='ClusterReplicationTest#leaderWithAMinority*'
 ```

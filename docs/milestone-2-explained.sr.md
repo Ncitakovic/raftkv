@@ -2,6 +2,13 @@
 
 Ovaj dokument objašnjava šta je urađeno u milestone 2, jednostavno i sa primerima. Detaljan dizajn (na engleskom) je u [DESIGN.md](DESIGN.md), sekcija 3. Brojevi linija (`fajl:linija`) važe za stanje koda u trenutku merge-a milestone-a 2.
 
+**Šta se od tada promenilo** (pravila izbora su ista):
+- Upisi se repliciraju, a `lastLogTerm` je pravi term poslednjeg zapisa (milestone 3). Ako je snapshot obrisao ceo log, računa se poslednji zapis iz snapshot-a (milestone 6).
+- `DurableKvStore` više ne postoji; server bez `RAFTKV_PEERS` je Raft klaster od jednog čvora (milestone 3).
+- Odsečen leader se sam povlači posle oko 300 ms bez odgovora većine (check-quorum, milestone 6). Zato više ne važi da sebe smatra leader-om sve dok se mreža ne spoji (3c, 6 i pitanje 8).
+- `ClusterElectionTest` ima 8 scenarija × 50 seed-ova × 2 mreže (mirna i „neprijateljska“: duga kašnjenja, preuređivanje, dupliranje) = 800 pokretanja, a ukupan broj testova je veći od 437.
+- U vežbi 8.3 brojevi linija i padova više nisu tačni: traži `return heardFromLeader` u metodi `hasActiveLeader()`. Test koji to danas sigurno hvata je `restartedFollowerWithAnUpToDateLogDoesNotDisruptTheLeader`.
+
 ---
 
 ## 1. Šta milestone 2 radi (za nekog ko ne zna Raft)

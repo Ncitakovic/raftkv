@@ -26,7 +26,7 @@ Obećanja ostaju ista kao u milestone-u 4: **potvrđen upis se nikad ne gubi**, 
    - Dve gRPC health provere. **Liveness** (`""`) znači „proces radi“. **Readiness** (`raftkv-quorum`) znači „ovaj čvor je leader ili zna ko je leader u svom termu“, tj. deo je kvoruma.
    - Rolling update menja sledeći pod tek kad je prethodni ponovo u kvorumu. Bez toga bi Kubernetes mogao da ugasi dva od tri čvora i klaster bi ostao bez većine.
 3. **Kubernetes ne sme da obori većinu.**
-   - PodDisruptionBudget `maxUnavailable: 1`: `drain` i rolling update smeju da skinu samo jedan pod istovremeno.
+   - PodDisruptionBudget `maxUnavailable: 1`: `drain` sme da skine samo jedan pod istovremeno. Rolling update ne gleda PDB; on sam ide pod po pod i čeka readiness.
    - Obavezni anti-affinity: svaki pod je na drugom čvoru, pa gubitak jednog čvora košta samo jednog člana.
 4. **Test na pravom Kubernetes-u.**
    - kind (Kubernetes in Docker): 1 control plane i 3 workera, lokalno i u CI-ju.
@@ -45,7 +45,7 @@ Usput je nađen i ispravljen **bag koji se vidi samo na Kubernetes-u**: restarto
 | `raft/ClusterConfig.java` | `RAFTKV_PEERS` sme da sadrži i ovaj čvor; njegov unos se proveri i preskoči (`:65`). Svi podovi tako dele istu listu, a StatefulSet ima samo jedan šablon. |
 | `raft/StatusListener.java` | `RaftNode` javlja svaku **promenu** statusa (uloga, term, poznat leader) i jednom gašenje čvora. Javlja se na Raft niti, bez polling-a. |
 | `raft/RaftNode.java` | `publishStatus` (`:841`) zove listener samo kad se status promeni; `stopped()` (`:833`) kod gašenja ili fail-stop-a. |
-| `server/HealthReporter.java` | Pretvara status u health odgovore. Liveness je `SERVING` od starta servera, a `NOT_SERVING` posle gašenja ili fail-stop-a. Readiness je `SERVING` tačno kad status ima leader-a (`:44`). |
+| `server/HealthReporter.java` | Pretvara status u health odgovore. Liveness je `SERVING` od starta servera, a `NOT_SERVING` posle gašenja ili fail-stop-a, i kad se fail-stop desi pre nego što serveri krenu (npr. oštećen snapshot). Readiness je `SERVING` tačno kad status ima leader-a (`:44`). |
 | `server/GrpcRaftTransport.java` | Ispravka iz koraka 2: kanal ka peer-u koji ne odgovara duže od 1 s se zatvori i otvori novi (`:62`, `Peer.channel()` na `:171`). |
 | `deploy/k8s/statefulset.yaml` | 3 replike, `Parallel`, anti-affinity (`:27`), ID iz imena poda (`:52`), zajednički `RAFTKV_PEERS` (`:54`), probe (`:70`–`86`), hardening (`:100`), disk po podu (`:113`). |
 | `deploy/k8s/services.yaml` | `raftkv-peers` (headless, `publishNotReadyAddresses`, `:12`) za Raft saobraćaj, i `raftkv` (ClusterIP) za klijente. |
@@ -122,7 +122,7 @@ Usput je nađen i ispravljen **bag koji se vidi samo na Kubernetes-u**: restarto
 | 1 | **Readiness = član kvoruma** (leader, ili zna leader-a svog terma). Liveness ne zavisi od Raft-a, osim posle fail-stop-a. | Rolling update i PDB broje ready podove. Da je readiness samo „proces radi“, Kubernetes bi mogao da ugasi sledeći pod pre nego što se prethodni vratio u Raft. Da liveness zavisi od Raft-a, particija bi naterala Kubernetes da restartuje zdrave podove. | `server/HealthReporter.java:44`, `:49`, `:54`; `deploy/k8s/statefulset.yaml:70`–`86` |
 | 2 | **Imena peer-a rade i pre nego što je pod ready** (`publishNotReadyAddresses`), a podovi kreću istovremeno (`Parallel`). | Pod je ready tek kad postoji leader, a leader-a nema bez većine. Uslov „ready pre DNS-a“ ili „redom“ bi bio deadlock. | `deploy/k8s/services.yaml:12`, `statefulset.yaml:13` |
 | 3 | **Disk po podu, i pod ostaje na čvoru gde je disk.** | Term, glas i log moraju preživeti pod. Inače bi restartovan čvor mogao da glasa dvaput u istom termu. U `drain` rundi pod čeka da se njegov čvor vrati, umesto da krene prazan negde drugde. | `statefulset.yaml:113`; provera u `test:chaos/KubernetesIT.java` (isti čvor posle drain-a) |
-| 4 | **Nikad više od jednog člana van stroja:** PDB `maxUnavailable: 1` i obavezni anti-affinity. | 3 čvora podnose 1 kvar. `drain` i rolling update poštuju PDB, a anti-affinity znači da gubitak jednog Kubernetes čvora košta samo jedan Raft glas. | `deploy/k8s/pdb.yaml:9`, `statefulset.yaml:27` |
+| 4 | **Nikad više od jednog člana van stroja:** PDB `maxUnavailable: 1` i obavezni anti-affinity. | 3 čvora podnose 1 kvar. `drain` poštuje PDB, rolling update sam ide pod po pod i čeka readiness, a anti-affinity znači da gubitak jednog Kubernetes čvora košta samo jedan Raft glas. | `deploy/k8s/pdb.yaml:9`, `statefulset.yaml:27` |
 | 5 | **Peer koji ne odgovara 1 s dobija potpuno nov kanal.** | Na Kubernetes-u se ista DNS adresa vraća sa novom IP adresom. Stari kanal može da ostane zaglavljen na staroj adresi. | `server/GrpcRaftTransport.java:62`, `:171`–`192` |
 
 Dodatno, u testu:
@@ -224,7 +224,7 @@ Sve komande se pokreću iz korena projekta (u Git Bash-u). Potrebni su Docker, [
 
 **1. Klaster na kind-u (~2–5 min prvi put):**
 ```bash
-deploy/kind/up.sh                       # ili KIND=/putanja/do/kind deploy/kind/up.sh
+SNAPSHOT_THRESHOLD=50 deploy/kind/up.sh # po potrebi i KIND=/putanja/do/kind; prag 50 treba testu iz koraka 5
 kubectl -n raftkv get pods -o wide      # raftkv-0, -1, -2, svaki na svom čvoru, READY 1/1
 ```
 
@@ -250,7 +250,7 @@ time kubectl -n raftkv rollout restart statefulset/raftkv && kubectl -n raftkv r
 ```
 Očekivano: 13–18 s, pod po pod.
 
-**5. Kubernetes test (~2 min):**
+**5. Kubernetes test (~2 min):** od milestone-a 6 svaka runda mora da napravi snapshot, pa klaster mora biti podignut sa `SNAPSHOT_THRESHOLD=50` (korak 1). Sa podrazumevanim pragom (10 000) test pada sa „no snapshot this round“.
 ```bash
 ./mvnw verify -Pk8s -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false
 ```

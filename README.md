@@ -21,7 +21,7 @@ The goal is a small cluster (3–5 nodes) that keeps accepting reads and writes 
 - **Group commit**: the leader appends the proposals waiting on its Raft thread with one `fsync` and one `AppendEntries` per follower. Clients see the same results as without it.
 - **Benchmarks** ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)): a load tool (`./mvnw verify -Pbench`) against 1-, 3- and 5-node clusters in Docker. Group commit gives about 8× more writes per second on one node and about 4× on three and five nodes. Failover takes a median of about 0.5 s, from killing the leader to the first acknowledged write. These are relative numbers from Docker Desktop on Windows.
 - **gRPC API**: `Put`, `Get`, `Delete` ([`kv.proto`](src/main/proto/kv.proto)), plus the standard gRPC health and reflection services. Health has two checks: `""` (liveness: the process runs; `NOT_SERVING` after a fail-stop) and `raftkv-quorum` (readiness: the node leads or knows the leader of its term).
-- **Durable Raft log**: entries are checksummed and `fsync`'d before a node acknowledges them. On startup a torn or corrupted tail (from a crash mid-write) is detected by CRC32 and cut; anything a crash cannot produce refuses to open instead of losing data.
+- **Durable Raft log**: entries are checksummed and `fsync`'d before a node acknowledges them. On startup a torn tail (from a crash mid-write) is detected by CRC32 and cut; a damaged record with intact ones after it, or anything else a crash cannot produce, refuses to open instead of losing data.
 - **One code path**: without peers, a node is a one-member Raft cluster: same log, same commit and read path, with a majority of one.
 - **Container-ready**: multi-stage Docker image running as a non-root user, configured by environment variables.
 - **Tests**: log recovery (torn and corrupted records), one test per Raft rule (votes, `AppendEntries`, commit, ReadIndex), every gRPC status code, and a single-node server end to end over real gRPC, including a restart.
@@ -153,12 +153,13 @@ grpcurl -plaintext -d '{"key":"x","value":"MQ=="}' localhost:50051 raftkv.v1.Key
 kind delete cluster --name raftkv           # remove everything
 ```
 
-Pods are ready only while they belong to a quorum (they lead or know the leader of their term), so `kubectl rollout restart statefulset/raftkv` replaces one pod at a time and waits until each has rejoined. Details: [DESIGN §6](docs/DESIGN.md).
+Pods are ready only while they belong to a quorum (they lead or know the leader of their term), so `kubectl -n raftkv rollout restart statefulset/raftkv` replaces one pod at a time and waits until each has rejoined. Details: [DESIGN §6](docs/DESIGN.md).
 
 The Kubernetes test suite runs against that cluster: five rounds (the leader pod deleted, a random pod deleted, a rolling restart, the leader's node drained, all pods deleted at once), each with concurrent clients whose history must be linearizable, no acknowledged write lost and identical Raft logs at the end:
 
 ```bash
-./mvnw verify -Pk8s -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false   # needs kubectl and the cluster above
+SNAPSHOT_THRESHOLD=50 deploy/kind/up.sh   # the suite needs a snapshot in every round
+./mvnw verify -Pk8s -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false   # needs kubectl
 ```
 
 Measured on kind (through `kubectl port-forward`): a deleted or drained leader costs 0.3–0.9 s without an acknowledged write, a whole rolling restart no more (it takes 13–18 s), and all pods deleted at once 4.5–6.6 s. In CI the `k8s` job creates the kind cluster and runs the suite; *Run workflow* with `k8s_runs` runs it several times in a row.
