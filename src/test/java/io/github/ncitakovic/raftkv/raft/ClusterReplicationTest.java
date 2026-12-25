@@ -474,6 +474,10 @@ class ClusterReplicationTest {
 
     // ---- reads (ReadIndex) ----
 
+    /** Old answers held back, and how often one arrives: together longer than {@link #LIMIT_MS}. */
+    private static final int SLOW_ANSWERS = 60;
+    private static final long SLOW_ANSWER_EVERY_MS = 100;
+
     @ParameterizedTest(name = "{0} network, seed {1}")
     @MethodSource("runs")
     void readOnTheNextLeaderSeesWritesAcknowledgedByThePreviousOne(Network network, long seed) {
@@ -530,9 +534,9 @@ class ClusterReplicationTest {
     /**
      * A response from the leader's own term that arrives late must not confirm a read that came after
      * the request was sent: by then a newer leader may have committed a write. Here the leader's
-     * requests are blocked (so the others elect a new leader and write x = 2), while a heartbeat answer
-     * from one follower, sent while it still followed the old leader, is held back and delivered only
-     * after the read arrives.
+     * requests are blocked (so the others elect a new leader and write x = 2), while heartbeat answers
+     * from one follower, sent while it still followed the old leader, arrive very late: one every 100 ms,
+     * which keeps the old leader's check-quorum satisfied, and the rest only after the read arrives.
      */
     @ParameterizedTest(name = "{0} network, seed {1}")
     @MethodSource("runs")
@@ -545,13 +549,18 @@ class ClusterReplicationTest {
         String slow = rest.get(0);
 
         cluster.holdResponses(slow, oldLeader);
-        cluster.runUntil("a heartbeat answer from " + slow + " is held", () -> cluster.heldResponseCount() > 0, LIMIT_MS);
+        cluster.runUntil("heartbeat answers from " + slow + " are held",
+                () -> cluster.heldResponseCount() >= SLOW_ANSWERS, LIMIT_MS);
         // No new requests between the old leader and the others, either way; responses still flow.
         for (String other : rest) {
             cluster.blockRequests(oldLeader, other);
             cluster.blockRequests(other, oldLeader);
         }
+        cluster.trickleHeldResponses(SLOW_ANSWER_EVERY_MS);
         cluster.write(rest, put("x", "2"), LIMIT_MS);
+        // Without this the read is simply refused, and the run shows nothing about old answers.
+        assertEquals(Role.LEADER, cluster.status(oldLeader).role(), "the old leader still believes it leads");
+        assertTrue(cluster.heldResponseCount() > 0, "an old answer is still to come");
 
         CompletableFuture<Optional<byte[]>> staleRead = cluster.read(oldLeader, "x");
         cluster.run(20);
@@ -568,7 +577,9 @@ class ClusterReplicationTest {
     /**
      * Five nodes, split {L, F} | {the other three}. L still hears from F in its own term, so it keeps
      * getting fresh answers; but they are only 2 of 5. The other three elect a leader and overwrite x.
-     * L must not count its old answers from the three towards a majority for a new read.
+     * L must not count its old answers from the three towards a majority for a new read. One of the
+     * three's old answers arrive very late, one every 100 ms: with F's they keep L's check-quorum
+     * satisfied, so L still believes it leads when the read arrives.
      */
     @ParameterizedTest(name = "{0} network, seed {1}")
     @MethodSource("runs")
@@ -583,18 +594,26 @@ class ClusterReplicationTest {
         List<String> followers = five.stream().filter(id -> !id.equals(oldLeader)).toList();
         String loyal = followers.get(0);
         List<String> majority = followers.subList(1, followers.size());
+        cluster.holdResponses(majority.getFirst(), oldLeader);
+        cluster.runUntil("heartbeat answers from " + majority.getFirst() + " are held",
+                () -> cluster.heldResponseCount() >= SLOW_ANSWERS, LIMIT_MS);
+        // No new requests between the two sides, either way; responses already on their way still arrive.
         for (String a : List.of(oldLeader, loyal)) {
             for (String b : majority) {
-                cluster.disconnect(a, b);
+                cluster.blockRequests(a, b);
+                cluster.blockRequests(b, a);
             }
         }
+        cluster.trickleHeldResponses(SLOW_ANSWER_EVERY_MS);
         cluster.write(majority, put("x", "2"), LIMIT_MS);
+        assertEquals(Role.LEADER, cluster.status(oldLeader).role(), "the old leader still believes it leads");
 
         CompletableFuture<Optional<byte[]>> staleRead = cluster.read(oldLeader, "x");
         cluster.run(1_000); // the old leader keeps exchanging AppendEntries with its loyal follower
         assertFalse(staleRead.isDone() && !staleRead.isCompletedExceptionally(),
                 "a leader with 2 of 5 answered a read");
 
+        cluster.releaseHeldResponses();
         cluster.run(20);
         cluster.healAll();
         cluster.runUntil("stale read failed", staleRead::isDone, LIMIT_MS);
