@@ -7,6 +7,7 @@ import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RaftGrpc;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
+import io.github.ncitakovic.raftkv.raft.RaftNode;
 import io.github.ncitakovic.raftkv.raft.RaftTransport;
 import io.grpc.ManagedChannel;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
@@ -62,8 +63,8 @@ public final class GrpcRaftTransport implements RaftTransport, AutoCloseable {
 
     /** How long a peer may fail before its channel is replaced. */
     public static final Duration RECONNECT_AFTER = Duration.ofSeconds(1);
-    /** Deadline of one InstallSnapshot chunk. */
-    public static final Duration SNAPSHOT_CALL_TIMEOUT = Duration.ofSeconds(2);
+    /** Deadline of a call that carries much data: an InstallSnapshot chunk or a large AppendEntries. */
+    public static final Duration LARGE_CALL_TIMEOUT = RaftNode.LARGE_REQUEST_TIMEOUT;
 
     private final Map<String, Peer> peers;
     private final Duration callTimeout;
@@ -111,19 +112,27 @@ public final class GrpcRaftTransport implements RaftTransport, AutoCloseable {
         return call(peerId, callTimeout, (stub, responses) -> stub.requestVote(request, responses));
     }
 
+    /**
+     * A request with large entries (a value may be 1 MiB) cannot arrive within a heartbeat's deadline
+     * on a slow link, however often it is sent, so it gets {@link #LARGE_CALL_TIMEOUT}.
+     */
     @Override
     public CompletableFuture<AppendEntriesResponse> appendEntries(String peerId, AppendEntriesRequest request) {
-        return call(peerId, callTimeout, (stub, responses) -> stub.appendEntries(request, responses));
+        Duration timeout = RaftNode.isLarge(request) ? largeCallTimeout() : callTimeout;
+        return call(peerId, timeout, (stub, responses) -> stub.appendEntries(request, responses));
     }
 
     /**
      * A chunk of up to 1 MiB may take longer than a heartbeat-sized call, so it gets
-     * {@link #SNAPSHOT_CALL_TIMEOUT} or the normal deadline, whichever is longer.
+     * {@link #LARGE_CALL_TIMEOUT} or the normal deadline, whichever is longer.
      */
     @Override
     public CompletableFuture<InstallSnapshotResponse> installSnapshot(String peerId, InstallSnapshotRequest request) {
-        Duration timeout = callTimeout.compareTo(SNAPSHOT_CALL_TIMEOUT) > 0 ? callTimeout : SNAPSHOT_CALL_TIMEOUT;
-        return call(peerId, timeout, (stub, responses) -> stub.installSnapshot(request, responses));
+        return call(peerId, largeCallTimeout(), (stub, responses) -> stub.installSnapshot(request, responses));
+    }
+
+    private Duration largeCallTimeout() {
+        return callTimeout.compareTo(LARGE_CALL_TIMEOUT) > 0 ? callTimeout : LARGE_CALL_TIMEOUT;
     }
 
     private <R> CompletableFuture<R> call(String peerId, Duration timeout,

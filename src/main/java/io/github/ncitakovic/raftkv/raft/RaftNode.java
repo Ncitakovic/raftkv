@@ -123,6 +123,17 @@ public final class RaftNode {
      */
     static final int MAX_ENTRY_BYTES_PER_REQUEST = 1024 * 1024;
 
+    /** An AppendEntries above this size is large: it may take longer than a heartbeat to arrive. */
+    static final int LARGE_REQUEST_BYTES = 64 * 1024;
+
+    /** How long a large AppendEntries may take before it counts as lost. */
+    public static final Duration LARGE_REQUEST_TIMEOUT = Duration.ofSeconds(2);
+
+    /** Whether {@code request} is large, so that its transport must give it {@link #LARGE_REQUEST_TIMEOUT}. */
+    public static boolean isLarge(AppendEntriesRequest request) {
+        return request.getSerializedSize() > LARGE_REQUEST_BYTES;
+    }
+
     private final String selfId;
     private final List<String> peerIds;
     private final PersistentState state;
@@ -181,6 +192,11 @@ public final class RaftNode {
     // the transfer in progress (leader only); and the chunks of one being received (follower).
     private Snapshot latestSnapshot;
     private final Map<String, SnapshotTransfer> transfers = new HashMap<>();
+    // Per peer, the large AppendEntries on its way to it, if any: its entries are not sent again meanwhile.
+    private final Map<String, LargeRequest> largeInFlight = new HashMap<>();
+
+    /** A large AppendEntries by its number ({@link #requestSeq}), and when it was sent. */
+    private record LargeRequest(long seq, long sentAtMs) {}
     private final SnapshotReceiver snapshotReceiver = new SnapshotReceiver();
 
     /** A snapshot being sent to one follower: the next offset to send, and the last chunk in flight. */
@@ -783,6 +799,7 @@ public final class RaftNode {
             nextIndex.clear();
             matchIndex.clear();
             transfers.clear();
+            largeInFlight.clear();
             lastAnswerMs.clear();
             failBatch(new NotLeaderException(selfId, Optional.ofNullable(newLeaderId)));
             failPending("node " + selfId + " stepped down before the entry was committed");
@@ -865,6 +882,7 @@ public final class RaftNode {
         leaderId = selfId;
         votesReceived.clear();
         transfers.clear();
+        largeInFlight.clear();
         lastAnswerMs.clear();
         leaderSinceMs = scheduler.nowMillis();
         cancelElectionTimer();
@@ -965,7 +983,14 @@ public final class RaftNode {
         }
     }
 
-    /** Sends {@code peer} the entries from its nextIndex on (none: a heartbeat), with the commit index. */
+    /**
+     * Sends {@code peer} the entries from its nextIndex on (none: a heartbeat), with the commit index.
+     *
+     * <p>Entries that are still on their way are sent again, which costs little while they are small.
+     * Large ones are not: on a slow link every heartbeat would add a copy, and the copies would take
+     * so much of the link that none arrives in time. Until a large request is answered or lost, the
+     * peer gets heartbeats without entries, which also confirm reads and keep it from an election.
+     */
     private void sendAppendEntries(String peer) {
         long term = state.currentTerm();
         long next = nextIndex.get(peer);
@@ -982,7 +1007,8 @@ public final class RaftNode {
                 .setPrevLogTerm(raftLog.termAt(prev))
                 .setLeaderCommit(commitIndex);
         long entryBytes = 0;
-        for (LogEntry entry : raftLog.entriesFrom(next, MAX_ENTRIES_PER_REQUEST)) {
+        List<LogEntry> entries = awaitsLargeAnswer(peer) ? List.of() : raftLog.entriesFrom(next, MAX_ENTRIES_PER_REQUEST);
+        for (LogEntry entry : entries) {
             Entry encoded = EntryCodec.toProto(entry);
             entryBytes += encoded.getSerializedSize();
             if (request.getEntriesCount() > 0 && entryBytes > MAX_ENTRY_BYTES_PER_REQUEST) {
@@ -992,14 +1018,27 @@ public final class RaftNode {
         }
         AppendEntriesRequest built = request.build();
         long seq = ++requestSeq;
+        if (isLarge(built)) {
+            largeInFlight.put(peer, new LargeRequest(seq, scheduler.nowMillis()));
+        }
         send(() -> transport.appendEntries(peer, built),
                 (response, error) -> onAppendEntriesResponse(peer, term, seq, response, error));
+    }
+
+    /** Whether a large AppendEntries to {@code peer} is unanswered and not old enough to count as lost. */
+    private boolean awaitsLargeAnswer(String peer) {
+        LargeRequest large = largeInFlight.get(peer);
+        return large != null && scheduler.nowMillis() - large.sentAtMs() < LARGE_REQUEST_TIMEOUT.toMillis();
     }
 
     private void onAppendEntriesResponse(String peer, long requestTerm, long seq, AppendEntriesResponse response,
             Throwable error) {
         if (stopped) {
             return;
+        }
+        LargeRequest large = largeInFlight.get(peer);
+        if (large != null && large.seq() == seq) {
+            largeInFlight.remove(peer); // answered or failed: its entries may be sent again
         }
         if (error != null) {
             log.debug("node {}: AppendEntries to {} failed: {}", selfId, peer, error.toString());
@@ -1031,7 +1070,7 @@ public final class RaftNode {
                 advanceCommitIndex();
             }
             nextIndex.put(peer, Math.max(next, matchIndex.get(peer) + 1));
-            if (nextIndex.get(peer) <= raftLog.lastIndex()) {
+            if (nextIndex.get(peer) <= raftLog.lastIndex() && !awaitsLargeAnswer(peer)) {
                 sendAppendEntries(peer); // more to send: do not wait for the heartbeat
             }
         } else if (response.getConflictIndex() > 0) {
@@ -1039,6 +1078,7 @@ public final class RaftNode {
             long retry = Math.max(match + 1, Math.min(response.getConflictIndex(), raftLog.lastIndex() + 1));
             if (retry < next) {
                 nextIndex.put(peer, retry);
+                largeInFlight.remove(peer); // what is on its way does not fit the peer's log
                 sendAppendEntries(peer);
             }
         } else {

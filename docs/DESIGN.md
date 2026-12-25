@@ -205,7 +205,7 @@ PreVote (§3.6) later changed scenarios c and e and added one more; the table th
 
 **`RaftService`** (server side) has no logic: it hands each RPC to `RaftNode`, which handles it on the Raft thread, so gRPC threads never touch Raft state. If the node cannot answer (stopped, or a failed persist), the call fails with `UNAVAILABLE`.
 
-**`GrpcRaftTransport`** (client side) keeps one plaintext channel per peer and puts a **100 ms deadline** on every call (below the 150 ms minimum election timeout). A peer that never answers becomes a failed call, which `RaftNode` treats as a lost message.
+**`GrpcRaftTransport`** (client side) keeps one plaintext channel per peer and puts a **100 ms deadline** on every call (below the 150 ms minimum election timeout). A peer that never answers becomes a failed call, which `RaftNode` treats as a lost message. Since then, calls that carry much data get 2 s: snapshot chunks (§7) and `AppendEntries` above 64 KiB (§7.7).
 
 **Reconnecting after a restart.** Docker showed three delays between a peer coming back and the leader reaching it. Each one is now handled:
 
@@ -939,6 +939,21 @@ Every milestone was checked again against its promises (branch `milestone-6/audi
 - **Closing the node could interrupt a disk write**, which looked like a disk error; it now waits up to 5 s for the running work.
 - **Tests that had lost their effect**: the vote-twice scenario (section 3) and the two stale-read scenarios, which check-quorum had weakened (§5.2).
 - **The random workload no longer caught stale reads** (0 of 200 seeds, 16 before check-quorum). A new fault and a client that only reads bring it to 72 of 200 (§5.2).
+
+### 7.7 After the audit: large values on slow links, data directory lock
+
+**Large values on slow links.** A 1 MiB value needs about 210 ms at 40 Mbit/s, but every call had 100 ms, so such a write could never reach a follower there. Measured with three real servers on one machine, every node-to-node link going through a proxy limited to 40 Mbit/s (not in the repository; three `Put`s of 1 MiB, one after another, 5 s each):
+
+| | `Put`s that succeeded | Leaders elected |
+|---|---|---|
+| before | 0 of 3 | 49 |
+| 2 s deadline for large requests only | 0 of 3 | 35 |
+| 2 s deadline, and no copy while one is on its way | **3 of 3**, about 300 ms each | 1 |
+
+- **The longer deadline is not enough.** The leader sends unanswered entries again with every heartbeat (50 ms) and every read, and the copies fill the link. So while an `AppendEntries` above 64 KiB is unanswered, its entries are not sent again; the follower gets requests without entries. They still confirm reads, satisfy check-quorum and hold off elections. The entries go out again when the request fails, when it is 2 s old, or at once if the follower's log turns out to differ. Small requests are sent as before.
+- **Limit.** It also worked at 25 Mbit/s, but not at 10 (0 of 3, 27 leaders elected). The likely reason is that heartbeats wait behind the large message in the same connection for longer than an election timeout. A second connection for large messages, or smaller pieces, would be the next step. Snapshot chunks are still sent again after 300 ms, so they need a faster link than this.
+
+**Data directory lock.** Nothing kept a second process from opening the same data directory and writing the same log and vote. `RaftKvServer` now takes an operating system lock on the file `lock` there (`DataDirLock`) before it reads anything, and refuses to start if another node holds it. The lock ends with the process, so a crash never leaves the directory locked.
 
 ## 8. References
 

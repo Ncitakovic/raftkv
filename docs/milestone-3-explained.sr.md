@@ -54,6 +54,8 @@ Ako `c` kasni, odgovor `c`-a ne treba: dovoljni su `a` i `b`.
 
 Jedan zahtev nosi najviše 64 zapisa i najviše 1 MiB zapisa (jedan veći zapis ide sam). Vrednost sme da bude 1 MiB, a gRPC odbija poruke veće od 4 MiB. Bez ograničenja u bajtovima follower koji zaostane za nekoliko velikih upisa odbijao bi svaki zahtev i nikad ne bi sustigao leader-a. To je naknadno nađeno i ispravljeno (test `largeEntriesAreSplitSoThatEveryRequestFitsInAGrpcMessage`).
 
+**Velike vrednosti na sporoj mreži** (dodato posle milestone-a 6). Zahtev veći od 64 KiB ima rok od 2 s umesto 100 ms. Dok je na putu, leader ne šalje iste zapise ponovo, nego šalje heartbeat-e bez zapisa. Sam duži rok nije pomogao: kopije sa svakim heartbeat-om su zagušile vezu. Merenje na 40 Mbit/s: ranije 0 od 3 upisa od 1 MiB, sada 3 od 3. Na 10 Mbit/s i dalje ne radi. Detalji: DESIGN §7.7.
+
 ### (b) Leader padne, follower sa zaostalim (pogrešnim) krajem loga
 
 Primer: `a` je leader u termu 2. Upisao je zapis 6 (term 2) samo kod sebe, a onda je odsečen. `b` i `c` biraju `b` za leader-a terma 3. `b` upiše NOOP na 6 (term 3) i zapise 7 i 8.
