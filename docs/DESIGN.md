@@ -926,6 +926,20 @@ As built (step 6):
 - **Benchmarks on Docker Desktop on Windows** measure this machine (fsync through a VM); the document reports them as relative numbers.
 - **CI time**: snapshots in the simulations add little; benchmarks run by hand, not in CI.
 
+### 7.6 Audit after milestone 6
+
+Every milestone was checked again against its promises (branch `milestone-6/audit`). What was wrong and is fixed, each with a test that failed before:
+
+- **Damage in the middle of the log** cut acknowledged entries silently; the log now refuses to open (section 2).
+- **State found on start was not forced to disk** (log records, the rename of `raft-state`), and a **failed directory fsync** was only logged at debug level. Both could undo something the node had already answered for. The same error now also stops the node when a snapshot or a log compaction is written.
+- **`AppendEntries` had no size limit**: several 1 MiB values in one request passed gRPC's 4 MiB limit, so followers refused it and the leader lost its majority. A request now carries at most 1 MiB of entries, or one larger entry (§4.4).
+- **A node that stopped while starting** could report itself alive forever (section 6).
+- **An `Error` while saving a snapshot** (e.g. `OutOfMemoryError`) blocked every later snapshot; it now stops the node.
+- **Closing the node could interrupt a disk write**, which looked like a disk error; it now waits up to 5 s for the running work.
+- **Tests that had lost their effect**: the vote-twice scenario (section 3) and the two stale-read scenarios, which check-quorum had weakened (§5.2).
+
+**Open:** the random workload no longer catches reads answered without a confirmation round (0 of 200 seeds, 16 before check-quorum); the directed tests do (§5.2).
+
 ## 8. References
 
 - Diego Ongaro and John Ousterhout, *In Search of an Understandable Consensus Algorithm (Extended Version)*, 2014. <https://raft.github.io/raft.pdf>
