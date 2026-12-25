@@ -52,12 +52,12 @@ Uz to: Docker image koji ne radi kao root, Docker Compose, GitHub Actions CI i d
 
 | Ideja | Gde je danas |
 |---|---|
-| Format zapisa i oporavak | `log/RaftLog.java:22`–`41` (opis formata), `replay` na `:301` |
-| `fsync` pre nego što se upis vrati | `log/RaftLog.java:213` (`channel.force`) |
-| Odsecanje polovičnog repa | `log/RaftLog.java:114`–`118` |
-| Deterministička primena, strogo redom | `store/KvStateMachine.java:27`–`40` |
+| Format zapisa i oporavak | `log/RaftLog.java:22`–`49` (opis formata), `replay` na `:459` |
+| `fsync` pre nego što se upis vrati | `log/RaftLog.java:298` (`channel.force`) |
+| Odsecanje polovičnog repa | `log/RaftLog.java:159`–`171` |
+| Deterministička primena, strogo redom | `store/KvStateMachine.java:46`–`59` |
 | Provera ulaza | `server/KeyValueService.java:53`–`54` (limiti) |
-| Stari log iz milestone-a 1 | `RaftKvServer` ga prepozna, upozori i ne dira ga (`test:RaftKvServerTest.java:88`) |
+| Stari log iz milestone-a 1 | `RaftKvServer` ga prepozna, upozori i ne dira ga (`test:RaftKvServerTest.java:142`) |
 
 ---
 
@@ -82,20 +82,24 @@ Ključ je redosled: korak 3 se završi pre koraka 5. **Ne postoji trenutak u kom
 
 Server je upisao zapise 1–41. Zapis 42 je stigao do diska samo do pola, i tada je nestalo struje.
 
-1. Pri pokretanju log se čita od početka (danas `RaftLog.replay`, `log/RaftLog.java:301`).
-2. Za svaki zapis: pročitaj dužinu i checksum. Ako bi zapis prešao kraj fajla, ili dužina nema smisla (≤ 0 ili veća od maksimuma), stani (`:312`).
-3. Pročitaj payload i izračunaj CRC32. Ako se ne poklapa, stani (`:319`).
-4. Zapisi 1–41 su ispravni. Kod zapisa 42 se staje, fajl se skrati na kraj zapisa 41, pa ponovo `fsync` (`:114`–`118`).
+1. Pri pokretanju log se čita od početka (danas `RaftLog.replay`, `log/RaftLog.java:459`).
+2. Za svaki zapis: pročitaj dužinu i checksum. Ako bi zapis prešao kraj fajla, ili dužina nema smisla (≤ 0 ili veća od maksimuma), stani (`:470`).
+3. Pročitaj payload i izračunaj CRC32. Ako se ne poklapa, stani (`:477`).
+4. Zapisi 1–41 su ispravni. Kod zapisa 42 se staje, fajl se skrati na kraj zapisa 41, pa ponovo `fsync` (`:159`–`171`).
 5. Zapis 42 nikad nije dobio `fsync`, pa ga klijent nikad nije dobio kao „OK“. Odsecanje je bezbedno.
 
-Šta se **ne** odseca: zapis sa ispravnim checksum-om, ali sa pogrešnim indeksom (rupa: 41 pa 43). Pad usred pisanja to ne može da napravi. To znači da je fajl oštećen na neki drugi način ili da ga je neko menjao. Tada server **odbija da se pokrene** i ne dira fajl (`:330`). Odsecanje bi tu tiho izgubilo potvrđene upise.
+Šta se **ne** odseca: zapis sa ispravnim checksum-om, ali sa pogrešnim indeksom (rupa: 41 pa 43). Pad usred pisanja to ne može da napravi. To znači da je fajl oštećen na neki drugi način ili da ga je neko menjao. Tada server **odbija da se pokrene** i ne dira fajl (`:488`). Odsecanje bi tu tiho izgubilo potvrđene upise.
+
+Isto važi za oštećen zapis **iza kog postoji ispravan zapis** (npr. zapis 20 od 41): zapis 20 je verovatno davno potvrđen, pa server odbija da se pokrene (`:164`). Izuzetak je grupa zapisa sa jednim `fsync`-om (batch). Kod nestanka struje disk može da upiše kasniji sektor, a raniji ne. Izgubljen sektor se čita kao same nule, pa se takva grupa odseca kao i svaki polovičan rep.
+
+Na kraju otvaranja se uvek poziva `fsync` (`:171`). Ako je proces ubijen između `write` i `fsync`, zapisi su ispravni, ali možda samo u kešu operativnog sistema, a čvor će ih od tog trenutka računati kao sačuvane.
 
 ### (c) Restart
 
 1. `docker compose restart` (ili `kill -9` pa novo pokretanje).
 2. Server otvori log i primeni redom svih 41 zapisa na praznu mapu.
-3. `KvStateMachine.apply` proverava da svaki indeks bude tačno `lastApplied + 1` (`store/KvStateMachine.java:28`). Zapis van reda ili ponovljen zapis je greška u programu, ne nešto što treba preskočiti.
-4. Mapa je ista kao pre pada. Test `dataSurvivesARestartByReplayingTheRaftLog` (`test:RaftKvServerTest.java:62`) to radi preko pravog gRPC-a.
+3. `KvStateMachine.apply` proverava da svaki indeks bude tačno `lastApplied + 1` (`store/KvStateMachine.java:47`). Zapis van reda ili ponovljen zapis je greška u programu, ne nešto što treba preskočiti.
+4. Mapa je ista kao pre pada. Test `dataSurvivesARestartByReplayingTheRaftLog` (`test:RaftKvServerTest.java:66`) to radi preko pravog gRPC-a.
 
 ---
 
@@ -103,13 +107,13 @@ Server je upisao zapise 1–41. Zapis 42 je stigao do diska samo do pola, i tada
 
 | # | Pravilo | Zašto | Gde (danas) |
 |---|---|---|---|
-| 1 | **`fsync` pre odgovora.** Upis se potvrdi tek kad je na disku. | Bez toga bi „OK“ bilo obećanje koje pad može da poništi. | `log/RaftLog.java:213` |
-| 2 | **Svaki zapis ima dužinu i CRC32.** | Dužina omogućava skok sa zapisa na zapis. CRC otkriva polovičan zapis i oštećene bitove. | `log/RaftLog.java:26`, `:312`, `:319` |
-| 3 | **Odseca se samo ono što pad može da napravi**, tj. polovičan rep. Sve ostalo (rupa u indeksima, nepoznat format) odbija otvaranje. | Polovičan rep nikad nije potvrđen, pa je odsecanje bezbedno. Rupa u sredini nije posledica pada, i „popravka“ bi izgubila potvrđene upise. | `log/RaftLog.java:114`–`118` (odsecanje), `:330`, `:335` (odbijanje) |
-| 4 | **Log je izvor istine; state machine je deterministički i primenjuje zapise strogo redom, tačno jednom.** | Isti log daje isto stanje. U Raft-u to znači: isti log na svim čvorovima daje iste podatke. | `store/KvStateMachine.java:27`–`40` |
+| 1 | **`fsync` pre odgovora.** Upis se potvrdi tek kad je na disku. | Bez toga bi „OK“ bilo obećanje koje pad može da poništi. | `log/RaftLog.java:298` |
+| 2 | **Svaki zapis ima dužinu i CRC32.** | Dužina omogućava skok sa zapisa na zapis. CRC otkriva polovičan zapis i oštećene bitove. | `log/RaftLog.java:27`, `:470`, `:477` |
+| 3 | **Odseca se samo ono što pad može da napravi**, tj. polovičan rep. Sve ostalo (rupa u indeksima, oštećen zapis pre ispravnog, nepoznat format) odbija otvaranje. | Polovičan rep nikad nije potvrđen, pa je odsecanje bezbedno. Rupa u sredini nije posledica pada, i „popravka“ bi izgubila potvrđene upise. | `log/RaftLog.java:159`–`171` (odsecanje), `:164`, `:488`, `:493` (odbijanje) |
+| 4 | **Log je izvor istine; state machine je deterministički i primenjuje zapise strogo redom, tačno jednom.** | Isti log daje isto stanje. U Raft-u to znači: isti log na svim čvorovima daje iste podatke. | `store/KvStateMachine.java:46`–`59` |
 | 5 | **Upisi imaju jedan redosled** (u M1 jedna brava, danas jedna Raft nit). | Indeksi moraju biti uzastopni, a primena mora pratiti redosled u logu. | danas `raft/RaftNode.java` (sav Raft rad na jednoj niti) |
 
-Još jedan detalj: `get` vraća **kopiju** vrednosti (`store/KvStateMachine.java:44`), pa pozivalac ne može da promeni stanje mimo loga (test `returnedValuesCannotMutateState`).
+Još jedan detalj: `get` vraća **kopiju** vrednosti (`store/KvStateMachine.java:83`), pa pozivalac ne može da promeni stanje mimo loga (test `returnedValuesCannotMutateState`).
 
 ---
 
@@ -117,6 +121,8 @@ Još jedan detalj: `get` vraća **kopiju** vrednosti (`store/KvStateMachine.java
 
 **Dokazuju** (danas u `RaftLogTest`, `KvStateMachineTest`, `KeyValueServiceTest`, `RaftKvServerTest`):
 - **polovičan zapis se odseče, a sve pre njega ostaje** (`tornRecordAfterATruncateIsDroppedOnOpen`, `recordWithABadChecksumAtTheEndIsDropped`);
+- **oštećen zapis pre ispravnog se odbija**, a fajl ostaje netaknut (`damageBeforeAnIntactRecordIsRefusedAndTheFileLeftUntouched`), dok se grupa sa izgubljenim sektorom odseca (`batchThatLostASectorIsDroppedEvenIfLaterRecordsAreIntact`);
+- **zapisi nađeni pri otvaranju dobijaju `fsync`** (`recordsFoundOnOpenAreForcedToDisk`);
 - **nepotpuno zaglavlje daje prazan log** (pad dok se fajl tek pravio): `incompleteHeaderStartsAnEmptyLog`;
 - **tuđ fajl, nepoznata verzija, rupa u indeksima i term koji ide unazad se odbijaju**, a fajl ostaje netaknut;
 - **isti zapisi daju isto stanje na svakoj „replici“** (`sameEntriesProduceSameStateOnEveryReplica`), a zapis van reda ili ponovljen zapis se odbija;
@@ -126,6 +132,7 @@ Još jedan detalj: `get` vraća **kopiju** vrednosti (`store/KvStateMachine.java
 **NE dokazuju:**
 - **Da disk zaista čuva ono što je `fsync` potvrdio.** Neki diskovi i virtuelne mašine lažu o `fsync`-u. To se ne može testirati iz Jave.
 - **Pravi nestanak struje.** Testovi prave polovičan zapis ručno, odsecanjem fajla. Ne gase mašinu.
+- **Oštećenje poslednjeg zapisa.** Izgleda isto kao polovičan zapis, pa se odseca čak i ako je bio potvrđen. Isto važi za oštećen zapis čija vrednost sadrži ceo sektor nula.
 - **Oštećenje u sredini fajla koje slučajno prođe CRC32.** CRC32 je provera, a ne kriptografski hash. Šansa za takav slučaj je oko 1 prema 4 milijarde po oštećenom zapisu.
 - **Performanse.** `fsync` po upisu je spor (od stotina mikrosekundi do više milisekundi, zavisno od diska). Merenja dolaze u milestone-u 6.
 
@@ -156,7 +163,7 @@ Još jedan detalj: `get` vraća **kopiju** vrednosti (`store/KvStateMachine.java
    `write` samo stavi podatke u keš operativnog sistema (page cache). Ako nestane struje, oni nestaju. `fsync` (`FileChannel.force`) čeka da disk potvrdi zapis. Zato odgovor klijentu ide tek posle njega.
 
 3. **Kako otkrivaš polovičan zapis posle pada?**
-   Svaki zapis ima dužinu i CRC32 payload-a. Ako zapis prelazi kraj fajla, ima besmislenu dužinu ili pogrešan CRC, to je kraj ispravnog dela. Fajl se skrati tu i ponovo se pozove `fsync`.
+   Svaki zapis ima dužinu i CRC32 payload-a. Ako zapis prelazi kraj fajla, ima besmislenu dužinu ili pogrešan CRC, to je kraj ispravnog dela. Ako iza njega nema ispravnog zapisa, fajl se skrati tu i ponovo se pozove `fsync`. Ako ga ima, to nije polovičan rep i server odbija da se pokrene.
 
 4. **Zašto je odsecanje bezbedno?**
    Polovičan zapis nikad nije završio `fsync`, a odgovor klijentu ide tek posle `fsync`-a. Dakle, nijedan klijent nije čuo „OK“ za taj zapis.
