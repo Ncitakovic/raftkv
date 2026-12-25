@@ -424,6 +424,52 @@ class RaftNodeSnapshotTest {
         assertEquals(10, raftLog.baseIndex());
     }
 
+    @Test
+    void aNewLeaderMayContinueASnapshotAnotherLeaderStarted() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        byte[] data = snapshotOf("k", "v");
+        installFrom("n2", 2, 10, 1, 0, java.util.Arrays.copyOfRange(data, 0, 4), false);
+
+        assertTrue(installFrom("n3", 3, 10, 1, 4, java.util.Arrays.copyOfRange(data, 4, data.length), true).getInstalled());
+
+        assertEquals(3, state.currentTerm());
+        assertEquals(new Snapshot(10, 1, data), store.saved.get(0));
+        assertArrayEquals(bytes("v"), stateMachine.get("k").orElseThrow());
+    }
+
+    @Test
+    void aCrashBetweenSavingAnInstalledSnapshotAndCuttingTheLogKeepsTheMatchingSuffix() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        appendFrom("n2", 1, 0, 0, 0,
+                put(1, "a", "1"), put(1, "b", "2"), put(1, "c", "3"), put(1, "d", "4"), put(1, "e", "5"));
+        crashAfterSavingInstalled("n2", 1, 3, 1, stateAfter(put(1, "a", "1"), put(1, "b", "2"), put(1, "c", "3")));
+        assertEquals(0, raftLog.baseIndex(), "the log was not cut before the crash");
+
+        restart(List.of("n2", "n3"), 0);
+
+        assertEquals(3, raftLog.baseIndex());
+        assertEquals(5, raftLog.lastIndex(), "entries 4 and 5 were acknowledged to the leader: they must survive");
+        assertEquals(3, node.commitIndex());
+        assertArrayEquals(bytes("3"), stateMachine.get("c").orElseThrow());
+    }
+
+    @Test
+    void aCrashBetweenSavingAnInstalledSnapshotAndCuttingTheLogDropsAConflictingLog() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        appendFrom("n2", 1, 0, 0, 0,
+                put(1, "a", "1"), put(1, "b", "2"), put(1, "c", "stale"), put(1, "d", "stale"));
+        crashAfterSavingInstalled("n3", 2, 3, 2, stateAfter(put(1, "a", "1"), put(1, "b", "2"), put(2, "c", "new")));
+        assertEquals(4, raftLog.lastIndex(), "the log was not cut before the crash");
+
+        restart(List.of("n2", "n3"), 0);
+
+        assertEquals(3, raftLog.baseIndex());
+        assertEquals(2, raftLog.baseTerm());
+        assertEquals(3, raftLog.lastIndex(), "entry 4 came after a conflicting entry 3: deleted");
+        assertArrayEquals(bytes("new"), stateMachine.get("c").orElseThrow());
+        assertEquals(2, state.currentTerm());
+    }
+
     // ---- restarting from a snapshot ----
 
     @Test
@@ -497,6 +543,18 @@ class RaftNodeSnapshotTest {
     @Test
     void aSnapshotThatCannotBeSavedStopsTheNode() throws Exception {
         store.failSaves = true;
+        startSingleNode(2);
+        put("a", "1");
+        writer.runAll();
+        scheduler.runPending();
+        assertEquals(List.of("stopped"), stops);
+        assertEquals(0, raftLog.baseIndex());
+    }
+
+    /** An Error (typically OutOfMemoryError: a snapshot is a whole copy of the state) is a failed save too. */
+    @Test
+    void anErrorWhileSavingASnapshotStopsTheNodeInsteadOfBlockingEveryLaterSnapshot() throws Exception {
+        store.saveError = new OutOfMemoryError("simulated");
         startSingleNode(2);
         put("a", "1");
         writer.runAll();
@@ -628,15 +686,33 @@ class RaftNodeSnapshotTest {
         assertEquals(Role.LEADER, node.status().role());
     }
 
-    /** Stops the node and starts a new one over the same log, state and snapshots. */
+    /** The snapshot reaches the disk, and the node goes down before it changes its log. */
+    private void crashAfterSavingInstalled(String leader, long term, long index, long snapshotTerm, byte[] data) {
+        store.crashAfterSave = true;
+        CompletableFuture<InstallSnapshotResponse> reply = node.onInstallSnapshot(InstallSnapshotRequest.newBuilder()
+                .setTerm(term).setLeaderId(leader)
+                .setLastIncludedIndex(index).setLastIncludedTerm(snapshotTerm)
+                .setData(com.google.protobuf.ByteString.copyFrom(data)).setDone(true)
+                .build());
+        scheduler.runPending();
+        assertInstanceOf(IOException.class, failure(reply).getCause(), "never acknowledged to the leader");
+        assertEquals(List.of("stopped"), stops);
+        store.crashAfterSave = false;
+    }
+
     private void restart(long threshold) throws IOException {
+        restart(List.of(), threshold);
+    }
+
+    /** Stops the node and starts a new one over the same log, state and snapshots. */
+    private void restart(List<String> peers, long threshold) throws IOException {
         node.stop();
         scheduler.runPending();
         raftLog.close();
         raftLog = RaftLog.open(logFile());
         state = PersistentState.open(dir.resolve("state"));
         stateMachine = new KvStateMachine();
-        startSingleNode(threshold);
+        startNode(peers, threshold);
     }
 
     private void put(String key, String value) throws Exception {
@@ -708,7 +784,13 @@ class RaftNodeSnapshotTest {
         void runAll() {
             List<Runnable> tasks = List.copyOf(queue);
             queue.clear();
-            tasks.forEach(Runnable::run);
+            for (Runnable task : tasks) {
+                try {
+                    task.run();
+                } catch (Error e) {
+                    // As in a real executor: it ends the task, and nobody else hears of it.
+                }
+            }
         }
     }
 
@@ -717,6 +799,8 @@ class RaftNodeSnapshotTest {
         private final SnapshotStore delegate;
         final List<Snapshot> saved = new ArrayList<>();
         boolean failSaves;
+        boolean crashAfterSave; // the snapshot is durable, but the node does not get further
+        Error saveError;
 
         RecordingStore(SnapshotStore delegate) {
             this.delegate = delegate;
@@ -732,8 +816,14 @@ class RaftNodeSnapshotTest {
             if (failSaves) {
                 throw new IOException("disk full");
             }
+            if (saveError != null) {
+                throw saveError;
+            }
             delegate.save(snapshot);
             saved.add(snapshot);
+            if (crashAfterSave) {
+                throw new IOException("crash after the snapshot was saved");
+            }
         }
     }
 }

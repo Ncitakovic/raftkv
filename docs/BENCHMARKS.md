@@ -69,8 +69,10 @@ chaos and Kubernetes suites. `Put` throughput, in operations per second, group c
 
 Failover median: 518, 551, 511 and 504 ms in runs 1, 2, 3 and 5.
 
-The ratios hold in every run. The absolute numbers move by up to about 30% between runs, and
-run 1 and run 2 vary more than runs 3 and 4. `Get` throughput varies the most: 2 281 to 5 228/s
+The gain from group commit holds in every run: 8–10× on one node, 4–5× on three and five. The
+absolute numbers move by up to about 30% between runs 3, 4 and 5. Runs 1 and 2 had configurations
+much slower than that: 41 `Put`/s on 3 nodes in run 1 and 32 on 5 nodes in run 2 (group commit off),
+about 60% and half of what the later runs gave. Both had failed operations (below). `Get` throughput varies the most: 2 281 to 5 228/s
 on 3 nodes with group commit off. These runs were made one after another on a desktop that was
 doing other things, which explains part of the spread.
 
@@ -113,5 +115,7 @@ a dead peer. The cause was not investigated further. The table above (run 3) has
 
 - Batch ReadIndex confirmations: one `AppendEntries` round for all the reads waiting at that
   moment, instead of one round per read.
-- Pipeline `AppendEntries`: send the next batch to a follower before the previous one is answered.
+- Pipeline `AppendEntries`: the leader already sends a new batch without waiting for the previous
+  answer, but each request starts at the last acknowledged entry, so it repeats the entries still
+  in flight. Moving `nextIndex` forward on send would send each entry once.
 - Measure on Linux with the nodes on separate machines, to get absolute numbers.

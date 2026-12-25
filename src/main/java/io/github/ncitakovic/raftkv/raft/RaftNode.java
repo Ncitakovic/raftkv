@@ -373,7 +373,9 @@ public final class RaftNode {
                     Snapshot snapshot = new Snapshot(index, term, encoder.encode());
                     snapshots.save(snapshot);
                     then = () -> onSnapshotSaved(snapshot);
-                } catch (IOException | RuntimeException e) {
+                } catch (Exception | Error e) {
+                    // An Error too (e.g. OutOfMemoryError): unhandled, it would leave snapshotInProgress
+                    // set for good, so no later snapshot could be taken or installed.
                     then = () -> onSnapshotFailed(e);
                 }
                 try {
@@ -410,10 +412,10 @@ public final class RaftNode {
         maybeTakeSnapshot(); // entries applied meanwhile may already reach the threshold again
     }
 
-    private void onSnapshotFailed(Exception e) {
+    private void onSnapshotFailed(Throwable e) {
         snapshotInProgress = false;
         if (!stopped) {
-            failStop(e);
+            failStop(e instanceof Exception ex ? ex : new IOException("could not save a snapshot", e));
         }
     }
 
