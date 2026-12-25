@@ -342,6 +342,29 @@ class RaftLogTest {
         }
     }
 
+    /** The last bytes of a sector may be the start of a record's length, which is zeros in any record. */
+    @Test
+    void damagedRecordThatStartsJustBeforeASectorBoundaryIsNotTakenForALostSector() throws IOException {
+        for (int before = 1; before <= 3; before++) {
+            Files.deleteIfExists(file());
+            long second;
+            try (RaftLog log = RaftLog.open(file())) {
+                log.append(1, Command.put("a", new byte[0]));
+                int padding = Math.toIntExact(512 - before - Files.size(file()));
+                log.truncateFrom(1);
+                log.append(1, Command.put("a", new byte[padding]));
+                second = Files.size(file());
+                assertEquals(512 - before, second);
+                log.append(1, Command.put("b", bytes("2")));
+                log.append(1, Command.put("c", bytes("3")));
+            }
+            flipByte(second + 20);
+            byte[] damaged = Files.readAllBytes(file());
+            assertThrows(IOException.class, () -> RaftLog.open(file()).close(), before + " bytes before the boundary");
+            assertArrayEquals(damaged, Files.readAllBytes(file()));
+        }
+    }
+
     @Test
     void unknownVersionIsRefused() throws IOException {
         Files.write(file(), ByteBuffer.allocate(RaftLog.FILE_HEADER_BYTES).putInt(RaftLog.MAGIC).put((byte) 9).array());

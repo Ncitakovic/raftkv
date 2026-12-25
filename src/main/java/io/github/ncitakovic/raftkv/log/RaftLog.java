@@ -537,7 +537,8 @@ public final class RaftLog implements Closeable {
 
     /**
      * Whether a disk sector in {@code from..to} is all zeros (of the first one, the part after
-     * {@code from}): the trace of a sector that was never written.
+     * {@code from}): the trace of a sector that was never written. Fewer bytes of that first sector
+     * than a record's length field prove nothing, because the high bytes of any length are zeros.
      */
     private static boolean lostASector(FileChannel channel, long from, long to) throws IOException {
         long start = from;
@@ -548,7 +549,7 @@ public final class RaftLog implements Closeable {
             }
             ByteBuffer sector = ByteBuffer.allocate((int) (end - start));
             readFully(channel, sector, start);
-            boolean zeros = true;
+            boolean zeros = sector.capacity() >= Integer.BYTES;
             for (byte b : sector.array()) {
                 zeros &= b == 0;
             }

@@ -1,6 +1,6 @@
 # RaftKV design
 
-This document describes what RaftKV does today, how Raft will be added, and the trade-offs behind each decision. It is updated at every milestone.
+This document describes what RaftKV does today, how Raft was added, and the trade-offs behind each decision. It is updated at every milestone.
 
 ## 1. Goals and non-goals
 
