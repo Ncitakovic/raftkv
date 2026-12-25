@@ -107,6 +107,7 @@ final class SimulatedCluster implements AutoCloseable {
     private final Set<List<String>> blockedRequests = new HashSet<>(); // [from, to]
     private final Set<List<String>> heldResponseLinks = new HashSet<>(); // [responder, caller]
     private final List<Runnable> heldResponses = new ArrayList<>();
+    private final Map<List<String>, Long> slowResponseLinks = new HashMap<>(); // [responder, caller] -> extra ms
     private Network network = Network.CALM;
     // Off only for mutation checks by hand (-Dsim.invariants=off): shows what client histories alone reveal.
     private boolean invariantsOn = !"off".equals(System.getProperty("sim.invariants"));
@@ -321,9 +322,18 @@ final class SimulatedCluster implements AutoCloseable {
         blockedRequests.add(List.of(from, to));
     }
 
+    /**
+     * Responses from {@code responder} to {@code caller} take {@code extraMs} longer, until
+     * {@link #healAll}; those already on their way then still arrive late. Requests are not affected.
+     */
+    void slowResponses(String responder, String caller, long extraMs) {
+        slowResponseLinks.put(List.of(responder, caller), extraMs);
+    }
+
     void healAll() {
         cutLinks.clear();
         blockedRequests.clear();
+        slowResponseLinks.clear();
     }
 
     /** Sets how hostile the network is from now on; messages already in flight keep their delay. */
@@ -781,7 +791,8 @@ final class SimulatedCluster implements AutoCloseable {
                 return;
             }
             call.apply(target.node()).whenComplete((response, error) -> {
-                Runnable send = () -> scheduler.schedule(Duration.ofMillis(delay()), () -> {
+                long extraMs = slowResponseLinks.getOrDefault(List.of(to, from), 0L);
+                Runnable send = () -> scheduler.schedule(Duration.ofMillis(delay() + extraMs), () -> {
                     if (error != null) {
                         if (original) {
                             result.completeExceptionally(error);
