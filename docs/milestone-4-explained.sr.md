@@ -157,6 +157,11 @@ Dodatno, u testovima:
   - pauziran ili odsečen leader: oko 2,1 s, a to određuje klijentov rok od 2 s;
   - kvar na follower-u: ništa vidljivo.
 
+**Provera posle milestone-a 6.** Tabela iznad važi za kraj milestone-a 4. U milestone-u 6 je dodat check-quorum (leader bez odgovora većine odstupa posle 300 ms), pa se deo grešaka teže vidi:
+- Mutacija „računaj i odgovore na zahteve poslate pre čitanja“ je u simulaciji padala samo u 146 od 200 pokretanja, jer je stari leader često odstupio pre čitanja. Scenariji su popravljeni: stari odgovori jednog follower-a stižu na svakih 100 ms, pa leader ostaje leader. Sada opet pada 200 od 200.
+- Mutaciju M1 (čitanje bez runde potvrde) **nasumični workload više ne hvata: 0 od 200**. Hvataju je ciljani testovi: `ClusterHistoryTest` 86 od 100 i scenariji zastarelog čitanja.
+- Simulacija sada pada i kad se neki čvor sam zaustavi zbog greške. Ranije je takav čvor samo izgledao nedostupno.
+
 **Lekcija iz koraka 6: test koji prolazi, ali proverava manje nego što misliš.**
 - Na CI-ju je odsecanje leader-a koštalo samo 0,3 s upisa, a lokalno 2,1 s. Leader ne odstupa sam kad izgubi većinu (nema check-quorum), pa su klijenti morali da dobijaju greške odmah.
 - Uzrok: Docker bira „gateway“ mrežu kontejnera delom po abecednom redu imena mreža i kroz nju objavljuje klijentski port. Testcontainers mreži daje nasumično (UUID) ime. Kad bi to ime došlo pre `bridge`, odsecanje od Raft mreže je odsecalo čvor i od klijenata, pa zastareo leader nije mogao da im se pokaže.
@@ -168,6 +173,7 @@ Dodatno, u testovima:
 - **Skokove sata, kvarove diska, gubitak paketa na nivou TCP-a.**
   - Čvorovi koriste monotoni sat.
   - Diskovi se ne kvare namerno.
+  - Izostavljen `fsync` se ne vidi: i pad u simulaciji i `docker kill` gase proces, ne mašinu, pa upisani a ne-`fsync`-ovani bajtovi prežive.
   - `tc` i `iptables` traže `NET_ADMIN`, pa mrežni kvarovi idu samo kroz `docker network disconnect`, `pause` i `kill`.
 - **Asimetrične particije u Docker-u** (A čuje B, ali B ne čuje A). Postoje samo u simulaciji.
 - **Duplikate upisa.** Ponovljen `Put` posle „outcome unknown“ može da se primeni dvaput. Testovi ga zato beleže kao novu operaciju sa novom vrednošću i ne proveravaju deduplikaciju.
@@ -272,7 +278,7 @@ git checkout -- src/main/java/io/github/ncitakovic/raftkv/store/RaftKvStore.java
 ```
 
 **6. Mutacija koju simulacija hvata, a milestone 3 nije:**
-U `src/main/java/io/github/ncitakovic/raftkv/raft/RaftNode.java` na liniji 263 promeni `> read.afterSeq()` u `> 0` (svaki odgovor u ovom termu se računa, i onaj na zahtev poslat pre čitanja), pa pokreni:
+U `src/main/java/io/github/ncitakovic/raftkv/raft/RaftNode.java`, u metodi `confirmReads` (danas linija 469), promeni `> read.afterSeq()` u `> 0` (svaki odgovor u ovom termu se računa, i onaj na zahtev poslat pre čitanja), pa pokreni:
 ```bash
 ./mvnw test -Dtest='ClusterReplicationTest#leaderWithAMinority*'
 ```
