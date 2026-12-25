@@ -153,12 +153,13 @@ grpcurl -plaintext -d '{"key":"x","value":"MQ=="}' localhost:50051 raftkv.v1.Key
 kind delete cluster --name raftkv           # remove everything
 ```
 
-Pods are ready only while they belong to a quorum (they lead or know the leader of their term), so `kubectl rollout restart statefulset/raftkv` replaces one pod at a time and waits until each has rejoined. Details: [DESIGN §6](docs/DESIGN.md).
+Pods are ready only while they belong to a quorum (they lead or know the leader of their term), so `kubectl -n raftkv rollout restart statefulset/raftkv` replaces one pod at a time and waits until each has rejoined. Details: [DESIGN §6](docs/DESIGN.md).
 
 The Kubernetes test suite runs against that cluster: five rounds (the leader pod deleted, a random pod deleted, a rolling restart, the leader's node drained, all pods deleted at once), each with concurrent clients whose history must be linearizable, no acknowledged write lost and identical Raft logs at the end:
 
 ```bash
-./mvnw verify -Pk8s -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false   # needs kubectl and the cluster above
+SNAPSHOT_THRESHOLD=50 deploy/kind/up.sh   # the suite needs a snapshot in every round
+./mvnw verify -Pk8s -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false   # needs kubectl
 ```
 
 Measured on kind (through `kubectl port-forward`): a deleted or drained leader costs 0.3–0.9 s without an acknowledged write, a whole rolling restart no more (it takes 13–18 s), and all pods deleted at once 4.5–6.6 s. In CI the `k8s` job creates the kind cluster and runs the suite; *Run workflow* with `k8s_runs` runs it several times in a row.
