@@ -280,9 +280,11 @@ class ClusterElectionTest {
         cluster.crash(voter);
         cluster.start(voter); // a new process, same data directory
 
-        // The rival asks for the voter's vote in the same term, with an equally up-to-date log.
+        // The rival asks for the voter's vote in the same term, with an equally up-to-date log, so only the
+        // vote on disk can refuse it.
         CompletableFuture<RequestVoteResponse> reply = cluster.node(voter).onRequestVote(RequestVoteRequest.newBuilder()
-                .setTerm(term).setCandidateId(rival).setLastLogIndex(0).setLastLogTerm(0).build());
+                .setTerm(term).setCandidateId(rival)
+                .setLastLogIndex(cluster.log(voter).lastIndex()).setLastLogTerm(cluster.log(voter).lastTerm()).build());
         cluster.runPending();
 
         assertFalse(reply.get().getVoteGranted(), "the vote for " + leader + " survived the restart");

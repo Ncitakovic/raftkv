@@ -13,6 +13,7 @@ import io.github.ncitakovic.raftkv.api.v1.CommandType;
 import io.github.ncitakovic.raftkv.api.v1.Entry;
 import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
 import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
+import io.github.ncitakovic.raftkv.api.v1.RequestVoteRequest;
 import io.github.ncitakovic.raftkv.api.v1.RequestVoteResponse;
 import io.github.ncitakovic.raftkv.log.Command;
 import io.github.ncitakovic.raftkv.log.RaftLog;
@@ -293,6 +294,22 @@ class RaftNodeSnapshotTest {
         assertArrayEquals(bytes("1"), stateMachine.get("x").orElseThrow());
     }
 
+    /** Election restriction (§5.4.1) with no entry left in the log: the snapshot's last entry counts. */
+    @Test
+    void votesAreComparedWithTheSnapshotWhenNoEntryFollowsIt() throws Exception {
+        startNode(List.of("n2", "n3"), 0);
+        assertTrue(installFrom("n2", 3, 10, 2, 0, snapshotOf("k", "v"), true).getInstalled());
+
+        assertFalse(voteFrom("n3", 4, 9, 2).getVoteGranted(), "shorter log");
+        assertFalse(voteFrom("n3", 5, 11, 1).getVoteGranted(), "older last term");
+        assertTrue(voteFrom("n3", 6, 10, 2).getVoteGranted(), "equal log");
+
+        scheduler.advance(TIMEOUT);
+        var preVote = transport.lastRequestVoteTo("n2").request();
+        assertEquals(10, preVote.getLastLogIndex());
+        assertEquals(2, preVote.getLastLogTerm());
+    }
+
     @Test
     void aFollowerKeepsItsEntriesAfterTheSnapshotIfItHoldsTheSnapshotsLastEntry() throws Exception {
         startNode(List.of("n2", "n3"), 0);
@@ -550,6 +567,13 @@ class RaftNodeSnapshotTest {
                 .build());
         scheduler.runPending();
         assertTrue(reply.isDone());
+        return reply.get();
+    }
+
+    private RequestVoteResponse voteFrom(String candidate, long term, long lastIndex, long lastTerm) throws Exception {
+        CompletableFuture<RequestVoteResponse> reply = node.onRequestVote(RequestVoteRequest.newBuilder()
+                .setTerm(term).setCandidateId(candidate).setLastLogIndex(lastIndex).setLastLogTerm(lastTerm).build());
+        scheduler.runPending();
         return reply.get();
     }
 
