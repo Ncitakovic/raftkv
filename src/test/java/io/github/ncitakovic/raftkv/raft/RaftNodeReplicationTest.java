@@ -231,6 +231,77 @@ class RaftNodeReplicationTest {
         assertEquals(entries + 1, node.commitIndex());
     }
 
+    /**
+     * On a slow link a copy of a large entry with every heartbeat would leave no room for any of them
+     * to arrive. While one is on its way, the follower gets heartbeats without entries instead.
+     */
+    @Test
+    void aLargeEntryIsNotSentAgainWhileItIsOnItsWay() throws Exception {
+        CompletableFuture<Applied> put = proposeLargeAsLeader();
+        var large = lastSentTo("n2");
+        assertEquals(1, large.request().getEntriesCount());
+
+        scheduler.advance(HEARTBEAT);
+        assertEquals(0, lastAppendTo("n2").getEntriesCount());
+        assertEquals(1, lastAppendTo("n2").getPrevLogIndex());
+        int sent = transport.appendEntries().size();
+        replyAppend("n2", true, 1, 0); // the heartbeat's answer: nothing more to do until the entry arrives
+        assertEquals(sent, transport.appendEntries().size(), "no exchange of empty requests without a pause");
+
+        CompletableFuture<Long> read = node.readIndex();
+        scheduler.runPending();
+        assertEquals(0, lastAppendTo("n2").getEntriesCount());
+        replyAppend("n2", true, 1, 0);
+        assertEquals(1, done(read), "a request without entries confirms a read");
+
+        CompletableFuture<Applied> next = node.propose(Command.put("b", bytes("2")));
+        scheduler.runPending();
+        complete(large, true, 2, 0);
+        assertEquals(2, done(put).index());
+        assertEquals(1, lastAppendTo("n2").getEntriesCount(), "what waited follows at once");
+        replyAppend("n2", true, 3, 0);
+        assertEquals(3, done(next).index());
+    }
+
+    @Test
+    void aLargeEntryIsSentAgainOnceItsRequestFailed() {
+        proposeLargeAsLeader();
+        lastSentTo("n2").reply().completeExceptionally(new IOException("unreachable"));
+        scheduler.advance(HEARTBEAT);
+        assertEquals(1, lastAppendTo("n2").getEntriesCount());
+    }
+
+    @Test
+    void aLargeEntryIsSentAgainOnceItsAnswerIsOverdue() {
+        proposeLargeAsLeader();
+        long timeout = RaftNode.LARGE_REQUEST_TIMEOUT.toMillis();
+        for (long t = HEARTBEAT; t < timeout; t += HEARTBEAT) {
+            scheduler.advance(HEARTBEAT);
+            assertEquals(0, lastAppendTo("n2").getEntriesCount(), "after " + t + " ms");
+            replyAppend("n2", true, 1, 0); // keeps the leader in place (check-quorum)
+        }
+        scheduler.advance(HEARTBEAT);
+        assertEquals(1, lastAppendTo("n2").getEntriesCount());
+    }
+
+    @Test
+    void aFollowerWhoseLogDiffersGetsTheRightEntriesAtOnceDespiteALargeRequestOnItsWay() {
+        proposeLargeAsLeader();
+        scheduler.advance(HEARTBEAT);
+        replyAppend("n3", false, 0, 1); // to the heartbeat: n3 does not even hold entry 1
+        assertEquals(0, lastAppendTo("n3").getPrevLogIndex());
+        assertTrue(lastAppendTo("n3").getEntriesCount() > 0);
+    }
+
+    /** A leader of three whose NOOP n2 holds; its next entry, of the largest size, is on its way. */
+    private CompletableFuture<Applied> proposeLargeAsLeader() {
+        startLeader();
+        replyAppend("n2", true, 1, 0);
+        CompletableFuture<Applied> put = node.propose(Command.put("big", new byte[1024 * 1024]));
+        scheduler.runPending();
+        return put;
+    }
+
     // ---- proposals ----
 
     @Test

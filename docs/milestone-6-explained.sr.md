@@ -126,7 +126,7 @@ Dodatno, simulacija posle svakog koraka proverava da je **svako vraćeno stanje*
 
 ## 5. Šta testovi dokazuju, a šta NE
 
-**Ukupno:** `./mvnw verify` daje 2768 testova, 0 grešaka (bilo je 2524 posle milestone-a 5). Plus `-Pchaos` (6 Docker rundi), `-Pk8s` (5 Kubernetes rundi) i `-Pbench` (merenja, ručno).
+**Ukupno:** `./mvnw verify` daje 2778 testova, 0 grešaka (bilo je 2524 posle milestone-a 5). Plus `-Pchaos` (6 Docker rundi), `-Pk8s` (5 Kubernetes rundi) i `-Pbench` (merenja, ručno).
 
 **Dokazuju:**
 - **Snapshot-ovi ne gube podatke i ne kvare Raft**, ni pod kvarovima:

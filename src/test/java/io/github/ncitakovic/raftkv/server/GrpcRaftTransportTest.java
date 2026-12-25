@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.protobuf.ByteString;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesRequest;
 import io.github.ncitakovic.raftkv.api.v1.AppendEntriesResponse;
+import io.github.ncitakovic.raftkv.api.v1.Entry;
 import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotRequest;
 import io.github.ncitakovic.raftkv.api.v1.InstallSnapshotResponse;
 import io.github.ncitakovic.raftkv.api.v1.RaftGrpc;
@@ -22,6 +23,7 @@ import io.github.ncitakovic.raftkv.raft.RaftNode;
 import io.github.ncitakovic.raftkv.raft.RaftStatus;
 import io.github.ncitakovic.raftkv.raft.Role;
 import io.github.ncitakovic.raftkv.store.KvStateMachine;
+import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.Status;
@@ -193,6 +195,29 @@ class GrpcRaftTransportTest {
 
             assertEquals(Status.Code.DEADLINE_EXCEEDED, failureCode(call));
         }
+    }
+
+    /** On a slow link a large value cannot arrive within the deadline of a heartbeat, however often it is sent. */
+    @Test
+    void onlyALargeAppendEntriesGetsALongerDeadline() throws Exception {
+        List<Long> remainingMs = new ArrayList<>();
+        String name = InProcessServerBuilder.generateName();
+        servers.add(InProcessServerBuilder.forName(name).directExecutor().addService(new RaftGrpc.RaftImplBase() {
+            @Override
+            public void appendEntries(AppendEntriesRequest request, StreamObserver<AppendEntriesResponse> responses) {
+                remainingMs.add(Context.current().getDeadline().timeRemaining(TimeUnit.MILLISECONDS));
+                responses.onNext(AppendEntriesResponse.getDefaultInstance());
+                responses.onCompleted();
+            }
+        }).build().start());
+        Duration callTimeout = Duration.ofMillis(500);
+        try (GrpcRaftTransport toPeer = transport(Map.of("x", () -> channel(name)), callTimeout)) {
+            await(toPeer.appendEntries("x", AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("a").build()));
+            await(toPeer.appendEntries("x", AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("a")
+                    .addEntries(Entry.newBuilder().setValue(ByteString.copyFrom(new byte[1024 * 1024]))).build()));
+        }
+        assertTrue(remainingMs.get(0) <= callTimeout.toMillis(), "heartbeat: " + remainingMs);
+        assertTrue(remainingMs.get(1) > callTimeout.toMillis(), "large request: " + remainingMs);
     }
 
     @Test
