@@ -23,6 +23,7 @@ import io.grpc.health.v1.HealthCheckRequest;
 import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
 import io.grpc.health.v1.HealthGrpc;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -189,6 +190,33 @@ class RaftKvServerTest {
             channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
             server.stop();
         }
+    }
+
+    @Test
+    void aSecondServerOnTheSameDataDirectoryIsRefusedUntilTheFirstStops() throws Exception {
+        RaftKvServer first = new RaftKvServer(0, dataDir, SINGLE);
+        first.start();
+        try {
+            IOException e = assertThrows(IOException.class, () -> new RaftKvServer(0, dataDir, SINGLE));
+            assertTrue(e.getMessage().contains("in use"), e.getMessage());
+        } finally {
+            first.stop();
+        }
+        RaftKvServer second = new RaftKvServer(0, dataDir, SINGLE);
+        second.start();
+        second.stop();
+    }
+
+    @Test
+    void aServerThatCannotOpenItsLogReleasesTheDataDirectory() throws Exception {
+        Path log = dataDir.resolve("raft-log");
+        Files.writeString(log, "this is not a Raft log, whatever its length");
+        IOException e = assertThrows(IOException.class, () -> new RaftKvServer(0, dataDir, SINGLE));
+        assertFalse(e.getMessage().contains("in use"), e.getMessage());
+        Files.delete(log);
+        RaftKvServer repaired = new RaftKvServer(0, dataDir, SINGLE);
+        repaired.start();
+        repaired.stop();
     }
 
     @Test

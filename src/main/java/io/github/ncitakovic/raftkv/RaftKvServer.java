@@ -1,5 +1,6 @@
 package io.github.ncitakovic.raftkv;
 
+import io.github.ncitakovic.raftkv.log.DataDirLock;
 import io.github.ncitakovic.raftkv.log.RaftLog;
 import io.github.ncitakovic.raftkv.raft.ClusterConfig;
 import io.github.ncitakovic.raftkv.raft.ExecutorScheduler;
@@ -68,6 +69,7 @@ public final class RaftKvServer {
     private final HealthStatusManager health = new HealthStatusManager();
     private final HealthReporter healthReporter;
     private final RaftNode node;
+    private final DataDirLock dataDirLock;
     private final RaftLog raftLog;
     private final ExecutorScheduler scheduler;
     private final ExecutorService snapshotWriter;
@@ -87,8 +89,15 @@ public final class RaftKvServer {
     public RaftKvServer(int port, Path dataDir, ClusterConfig cluster, long snapshotThreshold, boolean groupCommit)
             throws IOException {
         warnAboutMilestoneOneLog(dataDir);
-        PersistentState state = PersistentState.open(dataDir);
-        this.raftLog = RaftLog.open(dataDir.resolve("raft-log"));
+        this.dataDirLock = DataDirLock.acquire(dataDir); // before anything in it is read or written
+        PersistentState state;
+        try {
+            state = PersistentState.open(dataDir);
+            this.raftLog = RaftLog.open(dataDir.resolve("raft-log"));
+        } catch (IOException | RuntimeException e) {
+            dataDirLock.close();
+            throw e;
+        }
         this.scheduler = ExecutorScheduler.singleThread("raft-" + cluster.nodeId());
         this.snapshotWriter = Executors.newSingleThreadExecutor(task -> {
             Thread thread = new Thread(task, "snapshot-" + cluster.nodeId());
@@ -165,6 +174,7 @@ public final class RaftKvServer {
         scheduler.close();
         transport.close();
         raftLog.close();
+        dataDirLock.close(); // last: from here on another node may use the directory
         log.info("RaftKV stopped");
     }
 
